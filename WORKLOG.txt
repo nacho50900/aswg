@@ -1,0 +1,116 @@
+REGISTRO DE TRABAJO — ASWG
+Formato: fecha · resumen · archivos tocados · pendiente
+==========================================================
+
+2026-11-11
+- Definida metodología a partir de docs/reference/ejemplo_metodologia.txt.
+- Creada estructura: backend/, frontend/, docs/, scripts/, WORKLOG.txt.
+- Backend: pyproject, constants, adsb/trajectory (CubicSpline), search/doppler_model
+  (tiempo de emisión retardado + versión naive para comparar), audio/spectrogram,
+  audio/ridge (argmax v0), api/main (/health).
+- Tests: 4 en backend/tests/test_doppler.py, todos OK.
+- Docs: README, ROADMAP, ARCHITECTURE, DECISIONS (D-001..D-006), SESSION_NOTES.
+- Pendiente: Fase 1 (simulador sintético). Ver docs/SESSION_NOTES.md.
+
+2026-11-11 (sesión 2)
+- Fase 1 hecha: aswg/sim/trajectories.py (kinematic_track, straight_pass, maneuvering_pass),
+  aswg/sim/synth.py (synthesize con fase de emisión), scripts/make_synthetic.py.
+- Tests: 8 en total, todos OK. Ridge sintético == doppler_curve (mediana < 1.5 Hz).
+- Pendiente: Fase 2 (ajuste paramétrico), compresión de audio, segundo evento en simulador.
+
+2026-11-11 (sesión 3)
+- audio/fit.py: linear_doppler (forma cerrada, tiempo retardado), fit_doppler, FitResult.ranges.
+- audio/ridge.py: extract_ridge_viterbi (devuelve ridge + fuerza).
+- Tests: 12 OK (analítico == numérico, recuperación de parámetros, rangos con inflate=2, Viterbi <= argmax a SNR -8 dB).
+- Hallazgo: suelo meas_sigma_hz necesario (sigma 0.01 s en t_cpa era irreal). Con maniobra el ajuste lineal sale sesgado con rms bajo -> D-007.
+- Pendiente: detección de eventos, offset, simulador 2 eventos, arreglar maneuvering_pass.
+
+2026-11-11 (sesión 4)
+- sim/trajectories.py: kinematic_track con t_ref, t_center en las pasadas, maneuvering_pass centrado, true_cpa.
+- sim/synth.py: refactor (_render, _add_noise) + synthesize_scene (varios eventos, silencio, fundidos); iters=12 en emisión.
+- audio/events.py: detect_segments (Otsu), analyze_recording, event_offsets.
+- Tests: 16 OK. Offset ≤0.07 s hasta SNR -5 dB; ruido puro -> sin eventos; sesgo crece con maniobra y rms lo delata.
+- Corregido D-007 (el hallazgo previo era artefacto de geometría). Añadido D-008.
+- Pendiente: Fase 3 (necesita D-002 y región), compresión de audio, márgenes automáticos del ajuste.
+
+2026-11-11 (sesión 5)
+- Sin respuesta a D-002/región: avanzada la parte de Fase 3 independiente de la fuente.
+- geo/enu.py (numpy puro), geo/geoid.py (GeoidModel, ConstantGeoid), adsb/loader.py (CSV + colmap, ft/m, fallback baro),
+  adsb/flights.py (FlightTrack, build_tracks), adsb/aircraft_types.py (semilla + load_type_table).
+- Tests: 21 OK (ENU ida/vuelta, geoide, ciclo completo sintético, huecos, baro, tipos).
+- Decisiones D-009, D-010. Aviso: colmap por defecto y tabla de tipos sin validar con datos reales.
+- Pendiente: Fase 4 (búsqueda/scoring), D-002, región, DEM real, Doc 8643 real.
+
+2026-11-11 (sesión 6)
+- Fase 4: search/cpa.py, search/locate.py, sim/universe.py (+Trajectory.shifted), Event guarda ridge, histéresis y select_events.
+- Primer barrido: 6/10 semillas OK, todas con 1 solo par superviviente (scoring sin ejercitar); 2 fallos por desfase demasiado estricto, 2 por evento partido.
+- Arreglos: tolerancias por celda (D-011), histéresis en detección, stats_out en locate.
+- Barrido final: 10/10 (60 vuelos) y 5/5 (300 vuelos), error 35-79 m. Tests: 27 OK.
+- Decisiones D-011, D-012, D-013. Pendiente: datos reales (D-002, región, DEM), robustez, scoring por brillo, API.
+
+2026-11-12 (sesión 7)
+- Decidida fuente ADS-B: adsb.lol globe_history (D-002). Comparadas OpenSky, ADS-B Exchange, adsb.fi.
+- Verificado desde el contenedor: releases de 2026 accesibles (parte .aa = 2 GB); descargados ~1.6 GB y extraídas 20 216 trazas reales.
+- adsb/readsb.py (parse_trace, iter_trace_files con tar en streaming/partes, load_readsb), scripts/adsblol_fetch.py, loader con .gz. Tests nuevos en test_readsb.py. 30 tests OK.
+- Datos reales: dt mediano 4 s (p90 ~20 s), alt_geom en 86% de puntos, 163/769 tramos de tipo desconocido (D-015).
+- Sensibilidad a muestreo/ruido ADS-B en simulación, parcial (D-016); universe.make_universe con planted_turn_deg_s.
+- Pendiente: grabación real + fecha/región del usuario; Hermite; tabla de tipos; DEM/geoide; tubos.
+
+2026-11-13 (sesión 8)
+- Tabla de tipos ICAO (JSON) -> D-015 resuelto: desconocidos 163 -> 26 de 769 en datos reales.
+- Velocidades ADS-B en el pipeline (readsb, loader, build_tracks) + corrección de marco (D-017).
+- Suavizador Kalman-RTS (adsb/smoothing.py, Trajectory.smoothed): error de velocidad 5-13x menor (D-016).
+- Curvatura terrestre en la rejilla (D-018). Corregido rms_hz en unidades ponderadas.
+- Hallazgo: trazas casi paralelas -> valle de coste largo; implementada Region de incertidumbre (D-019).
+- Ajuste de núcleo por evento (D-020): d_cpa 22% -> 3% con viraje 0.5 deg/s.
+- Corrección: los casos de 1.5 y 3 deg/s eran órbitas (varias vueltas), no pasadas curvas.
+- Tests: 41 OK. Pendiente: datos reales del usuario, >2 eventos, viento, DEM, filtro robusto.
+
+2026-11-13 (sesión 8, continuación)
+- locate/score_tuple/_region generalizados a N>=2 eventos; make_universe(n_events=3, heading_c_offset_deg).
+- Simulación: 3er evento a 80° reduce la región de 600-750x150 m a 150-300x150 m; 3º casi paralelo (15°) -> 450x150 m (D-021).
+- Pendiente: viento, filtro robusto a atípicos, DEM, datos reales del usuario.
+
+2026-11-13 (sesión 8, final)
+- Kalman-RTS robusto (Huber): error de velocidad con 8% de atípicos 1.14 -> 0.44 m/s (D-022).
+- Viento: análisis corregido (c efectivo; ~1 Hz con 10 m/s, no 4 Hz) -> no se modela (D-023).
+- API /events y /analyze con tests de extremo a extremo; frontend con mapa Leaflet (sin probar en navegador) (D-024).
+- Benchmark: radio 15/30/50 km -> 5/19/47 s (187 vuelos), rango 1 en los tres.
+- Pendiente: datos reales del usuario, jobs en segundo plano, N>=3 con ruido, prueba del frontend.
+
+2026-11-13 (sesión 8, validación con tráfico real)
+- 6 escenas con trayectorias ADS-B reales y audio sintético. Primera pasada: 4/6 fallaban (maniobras, lentos/lejanos, ancla temporal).
+- Arreglos: rangos amplios si el ajuste no es fiable; ancla por pico; desfase común con ventana ancha e interpolación; 3 celdas gruesas refinadas; la región actualiza el mínimo (D-026..D-028).
+- Final: 12/12 en rango 1, error 0-35 m, región con la verdad. Cada escena 50-140 s.
+- Corrección: rms bajo no garantiza t_cpa fiable (rms 0.92 Hz con error de 11.7 s).
+
+2026-11-13 (sesión 8, rendimiento)
+- Perfil de locate en escena real: 118 s -> 37 s (D-029): desfase grueso-fino, desfase absoluto reutilizado en refinado/región, etapa 1 acotada por caja y muestreo de 2 s, cpa con ventana.
+- Una versión más rápida (24 s) recortaba el valle de la región; lo detectó test_region_is_elongated... (aviso en D-029).
+- 48 tests OK. 12 escenas reales: rango 1, error 0-79 m, región con la verdad.
+
+2026-11-13 (sesión 8, 14 escenas reales)
+- 14 escenas: 12/14 primera pasada -> 14/14 tras detección por picos, ancla recalibrada (28 eventos) y arreglo de tramos (D-030..D-032). En muestra.
+- Viento en el sintetizador; 5 escenas con 10 m/s: 35-106 m de error.
+- Suite: 52 tests OK. Pendiente: lotes viento/SNR0 completos, escenas fuera de muestra, datos reales del usuario.
+
+2026-11-13 (sesión 8, validación ampliada)
+- 14 escenas: viento 10 m/s -> 14/14 (mediana 35 m, máx 106 m); SNR 0 dB -> 14/14 (mediana 0 m, máx 79 m).
+- 5 pares fuera de muestra: 5/5 en rango 1, 0 m, región con la verdad.
+- 52 tests OK; docs actualizados.
+
+2026-11-15 (sesión 9, audio real)
+- Recibidos sound.mp3 (1751.5 s) y coordenadas 40.87640,-73.52621 (NY). Transcripción: filmado un 8 de septiembre, sin año; un clip de 1 min a las 20:37 UTC; pareja a 920 s.
+- adsblol_stream.py (streaming sin guardar 4 GB), write_table_csv, matched.py. Días 2026-09-08 y 2025-09-08 procesados.
+- Resultado negativo: ningún vuelo ni pareja detectable en el audio real; sensibilidad calibrada con curvas inyectadas (D-033).
+- Pendiente: año/fecha/hora exactos o tiempos de las curvas; posible edición del mp3.
+
+2026-11-17 (sesión 9, audio real correcto)
+- El audio anterior era equivocado (D-033 retractado); recibido Unknown_location_sound.webm (3600 s).
+- Curvas del usuario: 1250-1320 s y 2080-2180 s. Ridges + ajuste; ADS-B 2026-09-08 las explica: CRJ9 a38237 (20:38:49 UTC) y PC12 a1dfeb (20:53:24 UTC).
+- locate a ciegas (ventana horaria, región +-15 km, jets incluidos, silencio apagado): rango 1, 106 m de la verdad, región con la verdad (D-034).
+- Nuevo: SearchConfig.candidate_classes (+ test), scripts/real_audio/ actualizado.
+
+2026-11-17 (sesión 9, detección automática)
+- audio/curves.py (seguidor multirresolución, 6+ tests), audio/detect_mf.py (experimental). Sobre la hora real: 59 curvas / 26 eventos; curva 2 (PC12) detectada; curva 1 (CRJ9) solo su tramo pronunciado.
+- No resuelto: aislar automáticamente la pareja usada por el autor (D-035).

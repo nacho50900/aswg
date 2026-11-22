@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ASWG</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    :root { --bg:#fff; --fg:#1a1a1a; --mut:#666; --ok:#1a7f37; --bad:#b3261e; --line:#d0d0d0; }
+    @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --fg:#e8e8e8; --mut:#9aa; --ok:#3fb950; --bad:#f2625a; --line:#333; } }
+    body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); max-width:60rem; margin:2rem auto; padding:0 1rem; }
+    label { display:block; margin:.4rem 0; } input { font:inherit; padding:.2rem .4rem; }
+    fieldset { border:1px solid var(--line); margin:1rem 0; } table { border-collapse:collapse; width:100%; font-size:.9rem; }
+    th, td { border-bottom:1px solid var(--line); padding:.25rem .4rem; text-align:left; } .mut { color:var(--mut); }
+    #map { height:420px; margin:1rem 0; border:1px solid var(--line); } #status.ok { color:var(--ok); } #status.bad { color:var(--bad); }
+  </style>
+</head>
+<body>
+  <h1>ASWG</h1>
+  <p class="mut">Geolocalización por curvas Doppler de aviones. API: <span id="status">comprobando…</span></p>
+  <form id="f">
+    <fieldset><legend>Grabación</legend>
+      <label>Audio WAV (si es vídeo/mp3: <code>ffmpeg -i entrada -ac 1 salida.wav</code>) <input type="file" name="audio" accept=".wav,audio/wav" required></label>
+    </fieldset>
+    <fieldset><legend>ADS-B y región</legend>
+      <label>Fichero ADS-B (en <code>backend/data/processed</code>) <input name="adsb_file" value="adsb.csv.gz" required></label>
+      <label>Centro lat <input name="lat0" type="number" step="any" required> lon <input name="lon0" type="number" step="any" required>
+        altura elipsoidal (m) <input name="h0" type="number" step="any" value="0"></label>
+      <label>Radio (m) <input name="region_half_m" type="number" value="15000"> paso (m) <input name="step_m" type="number" value="500"></label>
+    </fieldset>
+    <button type="submit">Localizar</button> <span id="msg" class="mut"></span>
+  </form>
+  <div id="out" hidden>
+    <h2>Eventos detectados</h2><table id="ev"></table>
+    <h2>Candidatos</h2><table id="cand"></table>
+    <p class="mut">La región es el conjunto de ubicaciones compatibles (valle de coste) más un margen heurístico; con trazas casi paralelas es alargada. No es una garantía de cobertura.</p>
+    <div id="map"></div>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const API = "http://127.0.0.1:8000";
+    const $ = (id) => document.getElementById(id);
+    fetch(API + "/health").then(r => r.json()).then(d => { $("status").textContent = d.status; $("status").className = "ok"; })
+      .catch(() => { $("status").textContent = "sin conexión (arranca uvicorn)"; $("status").className = "bad"; });
+    function fill(tbl, head, rows) {
+      tbl.replaceChildren();
+      const add = (cells, tag) => { const tr = document.createElement("tr");
+        cells.forEach(c => { const e = document.createElement(tag); e.textContent = c; tr.appendChild(e); }); tbl.appendChild(tr); };
+      add(head, "th"); rows.forEach(r => add(r, "td"));
+    }
+    let map, layer;
+    $("f").addEventListener("submit", async (e) => {
+      e.preventDefault(); $("msg").textContent = "analizando… (puede tardar minutos)"; $("out").hidden = true;
+      try {
+        const res = await fetch(API + "/analyze", { method: "POST", body: new FormData(e.target) });
+        const data = await res.json();
+        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
+        fill($("ev"), ["#", "t_cpa (s)", "f0 (Hz)", "v (m/s)", "d_cpa (m)", "rms (Hz)"],
+          data.events.map(v => [v.index, v.t_cpa.toFixed(1), v.f0_hz.toFixed(1), v.v_m_s.toFixed(1), v.d_cpa_m.toFixed(0), v.rms_hz.toFixed(2)]));
+        fill($("cand"), ["#", "vuelos (tipo)", "lat, lon (mejor punto)", "coste", "región mayor × menor (m)"],
+          data.candidates.map((c, i) => [i + 1, c.icao24s.map((h, k) => h + " (" + (c.type_codes[k] || "?") + ")").join(" → "),
+            c.lat.toFixed(5) + ", " + c.lon.toFixed(5), c.cost.toFixed(3),
+            c.region ? c.region.extent_major_m.toFixed(0) + " × " + c.region.extent_minor_m.toFixed(0) + (c.region.truncated ? " (truncada)" : "") : "—"]));
+        $("out").hidden = false; $("msg").textContent = (data.stats.warnings || []).join(" · ");
+        if (!map) { map = L.map("map"); L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(map); }
+        if (layer) layer.remove(); layer = L.layerGroup().addTo(map);
+        const best = data.candidates[0];
+        if (best) {
+          if (best.region) best.region.points_geojson.coordinates.forEach(([lo, la]) => L.circleMarker([la, lo], { radius: 3 }).addTo(layer));
+          const c = best.region ? best.region.centroid : { lat: best.lat, lon: best.lon };
+          L.marker([c.lat, c.lon]).addTo(layer).bindPopup("Centroide de la región del candidato 1");
+          map.setView([c.lat, c.lon], 14);
+        } else { $("msg").textContent = "sin candidatos"; }
+      } catch (err) { $("msg").textContent = "error: " + err.message; }
+    });
+  </script>
+</body>
+</html>
