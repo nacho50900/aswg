@@ -28,7 +28,16 @@
         altura elipsoidal (m) <input name="h0" type="number" step="any" value="0"></label>
       <label>Radio (m) <input name="region_half_m" type="number" value="15000"> paso (m) <input name="step_m" type="number" value="500"></label>
     </fieldset>
-    <button type="submit">Localizar</button> <span id="msg" class="mut"></span>
+    <fieldset><legend>Modo automático (sin ventanas de tiempo ni bandas manuales)</legend>
+      <label>Ventana horaria UTC plausible de la grabación (opcional, recomendable): desde <input name="window_start" placeholder="2026-09-08T20:15:00Z" size="22">
+        hasta <input name="window_end" placeholder="2026-09-08T21:05:00Z" size="22"></label>
+      <label>Paso (m) del modo automático <input id="auto_step" type="number" value="1000"> <span class="mut">(1000 m: unos minutos; 500 m: 4 veces más lento)</span></label>
+      <label>Velocidad del sonido (m/s) <input name="sound_speed" type="number" step="0.5" value="343" style="width:5em"> <span class="mut">(331,3 + 0,606·T °C)</span></label>
+      <label>Viento (m/s) hacia el este <input name="wind_east" type="number" step="0.5" value="0" style="width:4.5em"> hacia el norte <input name="wind_north" type="number" step="0.5" value="0" style="width:4.5em"> <span class="mut">(medido o de reanálisis; no lo ajustes a ojo)</span></label>
+      <label><input name="use_weather" type="checkbox" value="true"> usar la meteorología real del día (Open-Meteo: viento y temperatura por altura, con refracción; necesita internet en el servidor; experimental)</label>
+    </fieldset>
+    <button type="submit">Localizar (eventos del detector de núcleo)</button>
+    <button type="button" id="auto">Localizar automático</button> <span id="msg" class="mut"></span>
   </form>
   <div id="out" hidden>
     <h2>Eventos detectados</h2><table id="ev"></table>
@@ -49,29 +58,57 @@
       add(head, "th"); rows.forEach(r => add(r, "td"));
     }
     let map, layer;
+    function render(data) {
+      fill($("ev"), ["#", "t_cpa (s)", "f0 (Hz)", "v (m/s)", "d_cpa (m)", "rms (Hz)"],
+        data.events.map(v => [v.index, v.t_cpa.toFixed(1), v.f0_hz.toFixed(1), v.v_m_s.toFixed(1), v.d_cpa_m.toFixed(0), v.rms_hz.toFixed(2)]));
+      fill($("cand"), ["#", "vuelos (tipo)", "lat, lon (mejor punto)", "coste", "región mayor × menor (m)"],
+        data.candidates.map((c, i) => [i + 1, c.icao24s.map((h, k) => h + " (" + (c.type_codes[k] || "?") + ")").join(" → "),
+          c.lat.toFixed(5) + ", " + c.lon.toFixed(5) + (c.position_source && c.position_source.startsWith("spectrogram_evidence") ? " (evidencia del espectrograma" + (c.atmosphere ? " + meteorología)" : ")") : ""), c.cost.toFixed(3),
+          c.region ? c.region.extent_major_m.toFixed(0) + " × " + c.region.extent_minor_m.toFixed(0) + (c.region.truncated ? " (truncada)" : "") : "—"]));
+      $("out").hidden = false;
+      const notes = (data.stats.warnings || []).concat(data.auto ? data.auto.caveats : []);
+      $("msg").textContent = notes.join(" · ") + (data.candidates[0] && data.candidates[0].atmosphere ? " · Meteorología: " + data.candidates[0].atmosphere.source : "");
+      if (!map) { map = L.map("map"); L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(map); }
+      if (layer) layer.remove(); layer = L.layerGroup().addTo(map);
+      const best = data.candidates[0];
+      if (best) {
+        if (best.region) best.region.points_geojson.coordinates.forEach(([lo, la]) => L.circleMarker([la, lo], { radius: 3 }).addTo(layer));
+        const c = best.region ? best.region.centroid : { lat: best.lat, lon: best.lon };
+        L.marker([c.lat, c.lon]).addTo(layer).bindPopup("Centroide de la región del candidato 1");
+        if (best.lat_locate !== undefined) L.circleMarker([best.lat_locate, best.lon_locate], { radius: 6, color: "#b3261e" }).addTo(layer).bindPopup("Mejor punto de locate (coste de curvas)");
+        if (best.position_source && best.position_source.startsWith("spectrogram_evidence")) L.circleMarker([best.lat, best.lon], { radius: 6, color: "#1a7f37" }).addTo(layer).bindPopup("Pico de evidencia del espectrograma" + (best.atmosphere ? " (con la meteorología)" : ""));
+        if (best.alt) L.circleMarker([best.alt.lat, best.alt.lon], { radius: 6, color: "#1f6feb" }).addTo(layer).bindPopup(best.alt.label + ": pico de evidencia");
+        map.setView([c.lat, c.lon], 14);
+      } else { $("msg").textContent = "sin candidatos"; }
+    }
+    function errText(data) { return typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail); }
     $("f").addEventListener("submit", async (e) => {
       e.preventDefault(); $("msg").textContent = "analizando… (puede tardar minutos)"; $("out").hidden = true;
       try {
         const res = await fetch(API + "/analyze", { method: "POST", body: new FormData(e.target) });
         const data = await res.json();
-        if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail));
-        fill($("ev"), ["#", "t_cpa (s)", "f0 (Hz)", "v (m/s)", "d_cpa (m)", "rms (Hz)"],
-          data.events.map(v => [v.index, v.t_cpa.toFixed(1), v.f0_hz.toFixed(1), v.v_m_s.toFixed(1), v.d_cpa_m.toFixed(0), v.rms_hz.toFixed(2)]));
-        fill($("cand"), ["#", "vuelos (tipo)", "lat, lon (mejor punto)", "coste", "región mayor × menor (m)"],
-          data.candidates.map((c, i) => [i + 1, c.icao24s.map((h, k) => h + " (" + (c.type_codes[k] || "?") + ")").join(" → "),
-            c.lat.toFixed(5) + ", " + c.lon.toFixed(5), c.cost.toFixed(3),
-            c.region ? c.region.extent_major_m.toFixed(0) + " × " + c.region.extent_minor_m.toFixed(0) + (c.region.truncated ? " (truncada)" : "") : "—"]));
-        $("out").hidden = false; $("msg").textContent = (data.stats.warnings || []).join(" · ");
-        if (!map) { map = L.map("map"); L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(map); }
-        if (layer) layer.remove(); layer = L.layerGroup().addTo(map);
-        const best = data.candidates[0];
-        if (best) {
-          if (best.region) best.region.points_geojson.coordinates.forEach(([lo, la]) => L.circleMarker([la, lo], { radius: 3 }).addTo(layer));
-          const c = best.region ? best.region.centroid : { lat: best.lat, lon: best.lon };
-          L.marker([c.lat, c.lon]).addTo(layer).bindPopup("Centroide de la región del candidato 1");
-          map.setView([c.lat, c.lon], 14);
-        } else { $("msg").textContent = "sin candidatos"; }
+        if (!res.ok) throw new Error(errText(data));
+        render(data);
       } catch (err) { $("msg").textContent = "error: " + err.message; }
+    });
+    $("auto").addEventListener("click", async () => {
+      const form = $("f"); if (!form.reportValidity()) return;
+      const fd = new FormData(form); fd.set("step_m", $("auto_step").value);
+      ["window_start", "window_end"].forEach(k => { if (!String(fd.get(k) || "").trim()) fd.delete(k); });
+      $("auto").disabled = true; $("out").hidden = true; $("msg").textContent = "enviando…";
+      try {
+        const res = await fetch(API + "/auto-locate", { method: "POST", body: fd });
+        const first = await res.json();
+        if (!res.ok) throw new Error(errText(first));
+        for (;;) {
+          await new Promise(r => setTimeout(r, 3000));
+          const st = await (await fetch(API + "/jobs/" + first.job_id)).json();
+          if (st.status === "error") throw new Error(st.error);
+          if (st.status === "done") { render(st.result); break; }
+          $("msg").textContent = (st.stage || "trabajando") + " · " + Math.round((st.progress || 0) * 100) + " %";
+        }
+      } catch (err) { $("msg").textContent = "error: " + err.message; }
+      finally { $("auto").disabled = false; }
     });
   </script>
 </body>

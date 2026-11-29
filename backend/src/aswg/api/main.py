@@ -1,12 +1,17 @@
-"""API v0 (síncrona): detectar eventos en un WAV y localizar con un CSV ADS-B del servidor.
+"""API v0: detectar eventos en un WAV y localizar con un CSV ADS-B del servidor.
 
-Las peticiones pueden tardar de segundos a minutos (búsqueda). Pendiente: jobs en segundo plano.
+`/analyze` es síncrono (eventos ya fijados por el detector de núcleo). `/auto-locate` + `/jobs/{id}` ejecutan el pipeline AUTOMÁTICO
+(curvas → parejas → locate → evidencia, D-037) como trabajo en segundo plano: tarda minutos y la UI consulta el estado.
 Seguridad: `adsb_file` se resuelve SOLO dentro de ASWG_DATA_DIR (por defecto backend/data/processed).
 """
 from __future__ import annotations
 
+import datetime as dt
 import io
 import os
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from math import gcd
 from pathlib import Path
 
@@ -21,13 +26,15 @@ from aswg.adsb.flights import build_tracks
 from aswg.adsb.loader import load_csv
 from aswg.audio.events import Event, analyze_recording
 from aswg.geo.enu import enu_to_geodetic
+from aswg.atmosphere import fetch_profile
+from aswg.search.auto import AutoConfig, AutoResult, auto_locate, region_shape
 from aswg.search.locate import SearchConfig, event_obs_from_event, locate
 
 TARGET_SR = 2000
 DATA_DIR = Path(os.environ.get("ASWG_DATA_DIR", Path(__file__).resolve().parents[3] / "data" / "processed"))
 TYPES_FILE = DATA_DIR.parent / "raw" / "icao_types.json"
 
-app = FastAPI(title="ASWG - Airplane SoundWave Geolocalization", version="0.2.0")
+app = FastAPI(title="ASWG - Airplane SoundWave Geolocalization", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -145,3 +152,154 @@ async def analyze(
             }
         out.append(item)
     return {"events": [_event_json(i, e) for i, e in enumerate(evs)], "candidates": out, "stats": stats}
+
+
+# ---------------------------------------------------------------- pipeline automático (trabajos en segundo plano)
+JOBS: dict[str, dict] = {}
+_JOBS_LOCK = threading.Lock()
+_EXECUTOR = ThreadPoolExecutor(max_workers=1)  # una búsqueda a la vez: consume mucha CPU
+MAX_JOBS = 20
+
+
+def _parse_utc(s: str | None) -> float | None:
+    """ISO 8601 ('2026-09-08T20:15:00Z', '2026-09-08 20:15') o epoch en segundos -> epoch UTC."""
+    if s is None or not str(s).strip():
+        return None
+    s = str(s).strip()
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, f"fecha no válida: {s!r} (usa ISO 8601, p. ej. 2026-09-08T20:15:00Z)")
+    return (d if d.tzinfo else d.replace(tzinfo=dt.timezone.utc)).timestamp()
+
+
+def _job_set(job_id: str, **kw) -> None:
+    with _JOBS_LOCK:
+        JOBS[job_id].update(kw)
+
+
+def _auto_json(res: AutoResult, origin: tuple[float, float, float], type_by_icao: dict[str, str | None], n_top: int = 5) -> dict:
+    def ll(xy3: np.ndarray) -> tuple[float, float]:
+        la, lo, _ = enu_to_geodetic(np.atleast_2d(xy3), origin)
+        return float(la[0]), float(lo[0])
+
+    cands = []
+    for i, r in enumerate(res.ranked[:n_top]):
+        c = r.cand
+        lat, lon = ll(c.x_enu)
+        item = {
+            "icao24s": list(c.icao24s), "type_codes": [type_by_icao.get(h) for h in c.icao24s],
+            "lat": lat, "lon": lon, "position_source": "locate", "cost": float(c.cost), "score": float(r.score), "log10p": float(r.hit.logp),
+            "rms_hz": list(c.rms_hz), "f0_hz": list(c.f0_hz), "heard_cpa_utc": [float(x) for x in c.heard_cpa],
+        }
+        if i == 0 and res.evidence is not None and res.x_evidence is not None:
+            item["lat_locate"], item["lon_locate"] = lat, lon
+            item["lat"], item["lon"] = ll(res.x_evidence)
+            item["position_source"] = "spectrogram_evidence" + ("+atmosphere" if res.atmosphere is not None else "")
+            if res.alt is not None and res.alt.get("x_evidence") is not None:
+                alat, alon = ll(res.alt["x_evidence"])
+                llat, llon = ll(res.alt["x_locate"])
+                item["alt"] = {"label": "sonido homogéneo (sin meteorología)", "lat": alat, "lon": alon, "lat_locate": llat, "lon_locate": llon}
+            if res.atmosphere is not None:
+                item["atmosphere"] = {"source": res.atmosphere.source, "summary": res.atmosphere.summary()}
+            ev = res.evidence
+            cen, major, minor, az = region_shape(ev["points"], ev["step_m"])
+            clat, clon = ll(cen)
+            la, lo, _ = enu_to_geodetic(ev["points"], origin)
+            item["region"] = {
+                "centroid": {"lat": clat, "lon": clon}, "extent_major_m": major, "extent_minor_m": minor, "azimuth_deg": az,
+                "margin": ev["margin"], "truncated": ev["truncated"], "peak": ev["peak"], "at_locate": ev["at_locate"],
+                "points_geojson": {"type": "MultiPoint", "coordinates": [[float(o), float(a)] for a, o in zip(la, lo)]},
+            }
+        cands.append(item)
+    return {
+        "events": [_event_json(i, e) for i, e in enumerate(res.events)],
+        "candidates": cands,
+        "auto": {"stats": res.stats, "caveats": [
+            "La ubicación es una estimación: con dos eventos una dirección queda casi libre (~±1 km en la validación real).",
+            "La región es orientativa (celdas cerca del pico de evidencia), no un intervalo de confianza.",
+            "Validado con una grabación real y simulaciones; el criterio de decisión se ajustó con ese caso.",
+        ]},
+        "stats": {"warnings": res.warnings},
+    }
+
+
+def _run_auto_job(job_id: str, y: np.ndarray, sr: int, adsb_path: Path, origin: tuple[float, float, float], cfg: SearchConfig,
+                  w0: float | None, w1: float | None, weather=None) -> None:
+    try:
+        _job_set(job_id, status="running", stage="Cargando ADS-B", progress=0.0)
+        table = load_csv(adsb_path)
+        types = load_type_table(TYPES_FILE) if TYPES_FILE.is_file() else SEED_TYPES
+        tracks = build_tracks(table, origin, type_table=types)
+        if w0 is not None:
+            tracks = [t for t in tracks if t.t1 >= w0]
+        if w1 is not None:
+            tracks = [t for t in tracks if t.t0 <= w1]
+        res = auto_locate(y, sr, tracks, cfg, AutoConfig(weather=weather), progress=lambda st, fr: _job_set(job_id, stage=st, progress=float(fr)))
+        out = _auto_json(res, origin, {t.icao24: t.type_code for t in tracks})
+        _job_set(job_id, status="done", stage="Terminado", progress=1.0, result=out)
+    except Exception as e:  # noqa: BLE001
+        _job_set(job_id, status="error", error=f"{type(e).__name__}: {e}")
+
+
+@app.post("/auto-locate")
+async def auto_locate_endpoint(
+    audio: UploadFile = File(...),
+    adsb_file: str = Form(...),
+    lat0: float = Form(...),
+    lon0: float = Form(...),
+    h0: float = Form(0.0),
+    region_half_m: float = Form(15000.0),
+    step_m: float = Form(1000.0),
+    obs_height_m: float = Form(0.0),
+    window_start: str | None = Form(None),
+    window_end: str | None = Form(None),
+    sound_speed: float = Form(343.0),
+    wind_east: float = Form(0.0),
+    wind_north: float = Form(0.0),
+    use_weather: bool = Form(False),
+) -> dict:
+    """Audio + ADS-B -> trabajo en segundo plano que detecta las curvas, elige la pareja de vuelos y localiza. Devuelve {job_id}.
+
+    `window_start`/`window_end` (ISO 8601 UTC o epoch) restringen los vuelos a la ventana horaria plausible de la grabación; sin ellas se
+    usa todo el fichero (más lento y con más falsas coincidencias). `sound_speed` (m/s en el suelo; 343 a 20 °C = 331,3 + 0,606·T) afecta al desajuste del modelo. `wind_east`/`wind_north` (m/s, viento uniforme medido o de reanálisis; 0 = sin viento; D-041) corrigen el desajuste del
+    modelo. La corrección por altitud (D-039) se DESCARTÓ con datos reales (D-040); el viento NO debe ajustarse por mínimo coste (D-041).
+    `use_weather` descarga de Open-Meteo el viento y la temperatura por altura para el día y la hora del paso (sin clave; necesita internet en el servidor)
+    y refina la pareja elegida con propagación estratificada y refracción (D-042); si falla, avisa y usa sonido homogéneo. Consulta `GET /jobs/{job_id}` hasta status = done | error."""
+    y, sr = read_wav(await audio.read())
+    path = _safe_data_path(adsb_file)
+    w0, w1 = _parse_utc(window_start), _parse_utc(window_end)
+    if w0 is not None and w1 is not None and w1 <= w0:
+        raise HTTPException(400, "window_end debe ser posterior a window_start")
+    if not 300.0 <= sound_speed <= 360.0:
+        raise HTTPException(400, "sound_speed fuera de rango (300-360 m/s)")
+    if abs(wind_east) > 60.0 or abs(wind_north) > 60.0:
+        raise HTTPException(400, "viento fuera de rango (±60 m/s)")
+    cfg = SearchConfig(region_half_m=region_half_m, step_m=step_m, obs_height_m=obs_height_m, c=sound_speed, wind=(wind_east, wind_north, 0.0))
+    job_id = uuid.uuid4().hex
+    with _JOBS_LOCK:
+        while len(JOBS) >= MAX_JOBS:
+            old = next((k for k, v in JOBS.items() if v["status"] in ("done", "error")), None)
+            if old is None:
+                raise HTTPException(429, "demasiados trabajos en curso; espera a que termine alguno")
+            del JOBS[old]
+        JOBS[job_id] = {"status": "queued", "stage": "En cola", "progress": 0.0, "result": None, "error": None, "duration_s": len(y) / sr}
+    weather = None
+    if use_weather:
+        cache_dir = DATA_DIR.parent / "raw" / "atmosphere"
+        weather = lambda t_utc: fetch_profile(lat0, lon0, t_utc, cache_dir=cache_dir)  # noqa: E731
+    _EXECUTOR.submit(_run_auto_job, job_id, y, sr, path, (lat0, lon0, h0), cfg, w0, w1, weather)
+    return {"job_id": job_id}
+
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str) -> dict:
+    with _JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(404, "trabajo desconocido (¿reiniciaste el servidor?)")
+        return dict(job)

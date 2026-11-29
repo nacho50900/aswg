@@ -114,3 +114,28 @@ Formato: fecha · resumen · archivos tocados · pendiente
 2026-11-17 (sesión 9, detección automática)
 - audio/curves.py (seguidor multirresolución, 6+ tests), audio/detect_mf.py (experimental). Sobre la hora real: 59 curvas / 26 eventos; curva 2 (PC12) detectada; curva 1 (CRJ9) solo su tramo pronunciado.
 - No resuelto: aislar automáticamente la pareja usada por el autor (D-035).
+
+2026-11-22 (sesión 10, preajuste por coherencia con ADS-B)
+- search/prescreen.py: una pasada barata para todos los eventos (etapa 1 compartida, coste rectilíneo vectorizado, coherencia de celda y desfase) + refine_hits (locate con solo los dos vuelos). scripts/real_audio/auto_pairs.py para el audio real. 4 tests nuevos.
+- Simulación (26 eventos con señuelos): preajuste 4-6 s + refinar 10 parejas ~13 s (antes ~100 s por pareja); pareja verdadera en rango 1 por identidad, locate a 35 m. La celda del preajuste no es fiable (3.6 km): se refina con región completa.
+- El apoyo de terceros eventos empeoraba el ranking (peso 0). Hay que excluir parejas de fragmentos del mismo paso (min_event_gap_s).
+- Negativo: con curvas del detector sobre audio sintético la pareja verdadera no se recupera (fragmentos cortos). Pendiente: calibrar con el audio real (--truth a38237,a1dfeb), extender fragmentos con ridge guiado por el modelo.
+
+2026-11-25 (sesión 11, cierre de D-036 e integración D-037)
+- Audio real: con rangos amplios, coste exacto en lote, dos anclas, afinado local y puntuación log10p + k·coste, la pareja CRJ9 + PC12 sale #1 sin ventanas manuales (posición de locate a 1061 m; pico de evidencia del espectrograma a 570 m). Monte Carlo con 295 vuelos reales: #1 en 5/6, error 10-118 m.
+- Hallazgos: la rejilla fina no mueve el punto (límite = información de la señal); no hay tercer evento válido; el margen de coste de la región no es fiable; mi nota previa de que la precisión venía de la rejilla era errónea.
+- Integración: search/auto.py, /auto-locate + /jobs/{id} (hilo, un trabajo a la vez), botón «Localizar automático» en el frontend, docs/AUTO_PIPELINE.md, D-036 cerrado y D-037. Tests nuevos en tests/test_auto.py; humo del frontend con jsdom.
+- Pendiente: validar con otra grabación real, fragmentos cortos, voz continua, trabajos persistentes.
+
+2026-11-26 (sesión 12, precisión: velocidad del sonido)
+- D-038: ajuste opcional de c (fit_sound_speed) en auto_locate, API y UI; auto_pairs.py --c y --c-sweep. En simulación recupera c (337 → 338) y baja el coste; sin probar con el audio real.
+2026-11-27 (sesión 12, cont.)
+- Barrido de c en el audio real: con c = 334-335 el error de locate baja de 1061 m a 71 m; el coste de locate con posición libre es plano y mínimo en 346, así que fit_sound_speed (retirado) habría empeorado. D-038 corrige; D-039 añade la corrección física por altitud (lapse_k, desactivada por defecto), sin validar con el audio real.
+- Suite: 75 tests OK por tramos.
+2026-11-27 (sesión 12, cont. 2)
+- La corrección por altitud (D-039) EMPEORA con datos reales (el PC12 a 5524 m pide c ≈ 338, el modelo daba 321): descartada y retirada de API/UI (D-040).
+- Modelo con viento uniforme (SearchConfig.wind; g analítico = derivada exacta del retardo, validado) y auto_pairs.py --wind-sweep / --wind. Sin validar con el audio real.
+2026-11-28 (sesión 12, cont. 3)
+- Barrido de viento en el audio real: coste verdadero 0.43 → 0.195 con (0, -12) m/s y error de locate 1061 → 381 m; pero ajustarlo por coste no es fiable (simulación con viento (8,-5): mínimo en (-16,-8)). API/UI aceptan viento dado por el usuario (D-041).
+2026-11-28 (sesión 12, cont. 4)
+- D-042: atmósfera real por altura (Open-Meteo) + propagación estratificada con refracción, validada contra un trazador de rayos independiente (Doppler ~1e-6; rayos rectos 1e-3). Integrada en locate/evidencia/API/UI/script. La API real no se pudo llamar desde el sandbox; sin validar con el audio real.

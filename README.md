@@ -1,5 +1,7 @@
 # ASWG — Airplane SoundWave Geolocalization
 
+> **Para arrancar rápido: `INICIO.md`.**
+
 Herramienta para geolocalizar dónde se grabó un audio (o vídeo) a partir de las curvas Doppler
 de aviones de hélice captadas en la pista, cruzándolas con datos históricos ADS-B y un DEM.
 
@@ -24,6 +26,16 @@ pip install -e ".[dev]"          # añade ".[data]" cuando toque ADS-B/DEM/audio
 pytest
 uvicorn aswg.api.main:app --reload   # http://127.0.0.1:8000/health
 ```
+
+## Localización automática (audio + ADS-B)
+
+```bash
+uvicorn aswg.api.main:app            # y en otra terminal: cd frontend && python -m http.server 5173  → http://localhost:5173
+python scripts/real_audio/auto_pairs.py --truth ICAO1,ICAO2   # diagnóstico con una pareja conocida
+python scripts/real_audio/validate_synthetic.py --trials 6    # Monte Carlo con tus vuelos reales plantados
+```
+`POST /auto-locate` (trabajo en segundo plano) + `GET /jobs/{id}`. Método, resultados medidos y **límites** (validado con una sola grabación real,
+incertidumbre ~±1 km): `docs/AUTO_PIPELINE.md`.
 
 ## Datos reales (ADS-B)
 

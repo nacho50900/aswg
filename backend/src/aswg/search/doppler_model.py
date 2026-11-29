@@ -19,8 +19,12 @@ def emission_times(
     c: float = SPEED_OF_SOUND,
     iters: int = 6,
     wind: np.ndarray | None = None,
+    lapse: float = 0.0,
 ) -> np.ndarray:
     """Tiempo de emisión (retardado) para cada instante de recepción t_obs.
+
+`lapse` (m/s por m de altura sobre el observador; 0 = sonido homogéneo): la velocidad del sonido baja con la altura; el retardo usa la
+    velocidad MEDIA del trayecto, c − lapse·h/2, con h la altura de la fuente sobre el observador (D-039).
 
     `wind` (3,) opcional: viento uniforme en m/s (ENU). A primer orden el sonido viaja a c_eff = c + w·n
     (n = dirección fuente→observador), tanto en el retardo como en el Doppler (D-023). El modelo de
@@ -32,7 +36,8 @@ def emission_times(
     for _ in range(iters):
         d = traj.position(t_e) - observer
         r = np.linalg.norm(d, axis=1)
-        c_eff = c if w is None else c + (-d / r[:, None]) @ w
+        c_path = c if not lapse else c - lapse * np.clip(d[:, 2], 0.0, None) / 2.0
+        c_eff = c_path if w is None else c_path + (-d / r[:, None]) @ w
         t_e = t_obs - r / c_eff
     return t_e
 
@@ -44,14 +49,17 @@ def doppler_curve(
     f0: float,
     c: float = SPEED_OF_SOUND,
     iters: int = 6,
+    lapse: float = 0.0,
 ) -> np.ndarray:
-    """Frecuencia oída f(t_obs) con tiempo de emisión retardado (modelo correcto)."""
+    """Frecuencia oída f(t_obs) con tiempo de emisión retardado (modelo correcto). Con `lapse`, el Doppler usa la velocidad del sonido a la
+    altura de la fuente (c − lapse·h): por teoría de rayos dτ/dt_e = v·u / c_fuente."""
     observer = np.asarray(observer, dtype=float)
-    t_e = emission_times(t_obs, traj, observer, c, iters)
+    t_e = emission_times(t_obs, traj, observer, c, iters, lapse=lapse)
     d = traj.position(t_e) - observer
     u = d / np.linalg.norm(d, axis=1, keepdims=True)
     v_r = np.einsum("ij,ij->i", traj.velocity(t_e), u)  # > 0: el avión se aleja
-    return f0 / (1.0 + v_r / c)
+    c_src = c if not lapse else c - lapse * np.clip(d[:, 2], 0.0, None)
+    return f0 / (1.0 + v_r / c_src)
 
 
 def doppler_curve_naive(

@@ -38,8 +38,8 @@ Estado: [ ] pendiente · [~] en curso · [x] hecho
 - [ ] Aceleración: hoy ~2–10 s por búsqueda (rejilla 61×61, 60–300 vuelos); no necesaria aún. Para regiones grandes: rejilla jerárquica o por tubos
 
 ## Fase 5 — Producto
-- [~] API: subir audio y buscar (`/events`, `/analyze`) hecha y probada; faltan jobs en segundo plano y autenticación (D-024)
-- [~] Frontend: formulario + tablas + mapa de región hechos pero sin probar en navegador; faltan espectrograma y curvas medidas vs modeladas
+- [~] API: `/events`, `/analyze` y `/auto-locate` + `/jobs/{id}` (trabajos en segundo plano en memoria, D-037) hechas y probadas; faltan trabajos persistentes, varios en paralelo y autenticación
+- [~] Frontend: formulario + modo automático con sondeo + tablas + mapa; probado solo con jsdom y fetch simulado, no en un navegador real; faltan espectrograma y curvas medidas vs modeladas
 - [ ] Validación con grabaciones propias en ubicación conocida
 
 - [x] Validación con tráfico ADS-B real y audio sintético (D-025): 12/12 en rango 1
@@ -49,7 +49,8 @@ Estado: [ ] pendiente · [~] en curso · [x] hecho
 
 - [x] Validación con audio real del vídeo de referencia (D-034): par correcto en rango 1 a 106 m de la verdad, con las limitaciones indicadas (no totalmente ciego, margen sobre el 2º estrecho). Falta: detector automático de eventos en este audio (hoy los ridges se extraen en ventanas elegidas a ojo) y búsqueda sin ventana horaria
 
-- [~] Detección automática de curvas (D-035): encuentra las dos curvas conocidas entre 26 eventos por hora, pero no selecciona la pareja; la curva 1 solo parcialmente
+- [x] Selección automática de la pareja y localización sin ventanas manuales (D-036, D-037): audio real #1, posición a 0,6-1 km; Monte Carlo #1 en 5/6. Límites en `docs/AUTO_PIPELINE.md`
+- [ ] Validar con otra grabación de ubicación conocida; alargar fragmentos cortos; audio con voz continua
 
 ## Siguiente paso sugerido
 1. Datos reales del usuario: fecha UTC, ventana horaria, centro y radio; grabación con coordenadas conocidas → medir error y cobertura real de la región (calibrar `region_margin_m`).

@@ -131,8 +131,16 @@ class SearchConfig:
     region_margin_m: float = 300.0  # margen por errores sistemáticos (interpolación ADS-B, altura, viento): HEURÍSTICO, sin calibrar con datos reales
     earth_curvature: bool = True  # el suelo cae ~d²/2R bajo el plano tangente (70 m a 30 km); False solo para simulaciones planas
     c: float = SPEED_OF_SOUND
+    atmosphere: object | None = None  # AtmosphereProfile (viento y temperatura por altura, D-042); si está, sustituye a c, wind y lapse_k en el modelo
+    wind: tuple = (0.0, 0.0, 0.0)  # viento uniforme (E, N, U) en m/s; (0,0,0) = sin viento (D-040)
+    lapse_k: float = 0.0  # gradiente de la velocidad del sonido con la altura (m/s por m); 0 = homogéneo; SOUND_LAPSE_PER_M ≈ 0.0039 (D-039)
     cpa_dt_s: float = 0.5
     cpa_dt_grid_s: float = 2.0  # muestreo del CPA en la etapa 1 (rejilla completa); el refinado usa cpa_dt_s
+
+    @property
+    def wind_vec(self) -> np.ndarray | None:
+        w = np.asarray(self.wind, dtype=float)
+        return w if np.any(w != 0.0) else None
 
 
 @dataclass
@@ -173,16 +181,32 @@ class Candidate:
     track_idx: tuple[int, ...] = ()  # índices en la lista de vuelos candidatos (un mismo icao24 puede tener varios tramos)
 
 
-def _model_g(traj: Trajectory, t_abs: np.ndarray, x: np.ndarray, c: float) -> np.ndarray:
-    """Factor Doppler g(t) = 1/(1+v_r/c) con tiempo de emisión; NaN fuera de cobertura ADS-B."""
-    te = emission_times(t_abs, traj, x, c, iters=8)
+def _model_g(traj: Trajectory, t_abs: np.ndarray, x: np.ndarray, c: float, lapse: float = 0.0, wind: np.ndarray | None = None, atmos=None) -> np.ndarray:
+    """Factor Doppler g(t) = 1/(1+v_r/c) con tiempo de emisión; NaN fuera de cobertura ADS-B.
+
+    `lapse` > 0: c − lapse·h (D-039, descartado con datos reales, D-040). `wind` (3,) m/s en ENU, uniforme (D-040): el sonido viaja sobre el suelo a
+    c_eff = c − w·u (u: observador→fuente), y de t = t_e + r/c_eff sale g = 1/(1 + v_r/c_eff + (w·v_perp)/c_eff²), la derivada exacta del retardo.
+    `atmos` (AtmosphereProfile, D-042): atmósfera estratificada con viento por altura y refracción; sustituye a c, lapse y wind."""
+    if atmos is not None:
+        from aswg.search.propagation import stratified_g
+
+        return stratified_g(traj, t_abs, np.asarray(x, dtype=float), atmos)
+    te = emission_times(t_abs, traj, x, c, iters=8, lapse=lapse, wind=wind)
     cov = (te >= traj.t_min) & (te <= traj.t_max)
     g = np.full(t_abs.shape, np.nan)
     if cov.any():
         tc = te[cov]
         d = traj.position(tc) - x
         u = d / np.linalg.norm(d, axis=1, keepdims=True)
-        g[cov] = 1.0 / (1.0 + np.einsum("ij,ij->i", traj.velocity(tc), u) / c)
+        vel = traj.velocity(tc)
+        vr = np.einsum("ij,ij->i", vel, u)
+        c_src = c if not lapse else c - lapse * np.clip(d[:, 2], 0.0, None)
+        if wind is None:
+            g[cov] = 1.0 / (1.0 + vr / c_src)
+        else:
+            w = np.asarray(wind, dtype=float)
+            c_eff = c_src - u @ w
+            g[cov] = 1.0 / (1.0 + vr / c_eff + ((vel - vr[:, None] * u) @ w) / c_eff**2)
     return g
 
 
@@ -266,7 +290,7 @@ def score_tuple(
     grids = []
     for i in range(n):
         gt = np.arange(ti[i].min() + lo - 0.5, ti[i].max() + hi + 0.5, 0.2)
-        grids.append((gt, _model_g(tracks[i].trajectory, gt, x, cfg.c)))
+        grids.append((gt, _model_g(tracks[i].trajectory, gt, x, cfg.c, cfg.lapse_k, cfg.wind_vec, cfg.atmosphere)))
 
     def evaluate(deltas: np.ndarray):
         costs, rms, f0s = [], [], []

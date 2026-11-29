@@ -25,7 +25,11 @@ DEM ──► altura observador / distancia oblicua ─────┤
 | `adsb/` | `Trajectory` (spline), (futuro) cargador Parquet, filtro hélice/jet |
 | `geo/` | (futuro) ENU, DEM, geoide |
 | `search/` | `doppler_model` (modelo directo), (futuro) filtros, scoring |
-| `api/` | FastAPI |
+| `search/prescreen.py` | preajuste de parejas de eventos (coste exacto, afinado local, coherencia), `refine_hits`, `support_events`, `uncertainty_region`, `mf_landscape` (evidencia del espectrograma) |
+| `atmosphere.py` | perfil de atmósfera (c, viento por altura) y cliente de Open-Meteo con caché (D-042) |
+| `search/propagation.py` | propagación estratificada: retardo por integral y Doppler con refracción en la fuente (D-042) |
+| `search/auto.py` | pipeline automático audio + ADS-B → pareja + ubicación (`auto_locate`) |
+| `api/` | FastAPI: `/events`, `/analyze`, `/auto-locate`, `/jobs/{id}` |
 
 ## Conceptos clave
 - **CPA**: punto de máximo acercamiento. **CPA retardado**: instante en que el observador lo oye (+ r/c, con distancia oblicua).

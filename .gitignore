@@ -11,3 +11,4 @@ backend/data/processed/*
 *.tif
 *.wav
 *.mp3
+scripts/real_audio/_cache/
