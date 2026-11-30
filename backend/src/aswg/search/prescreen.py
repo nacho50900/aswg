@@ -210,7 +210,7 @@ def _event_items(ev: EventObs, D, T, S, mask, cand, grid, cfg: SearchConfig, pc:
                     for dl in deltas:
                         sh = T[ia[sl], cells] - an + dl
                         g = _exact_g_batch(traj, t[None, :] + sh[:, None], grid[cells], cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere)
-                        c = _robust_cost_batch(f, g, w, cfg.sigma_hz)[0]
+                        c = _robust_cost_batch(f, g, w, cfg.sigma_hz, t, cfg.f0_drift_sigma)[0]
                         better = c < best
                         best = np.where(better, c, best)
                         bshift = np.where(better, sh, bshift)
@@ -234,7 +234,7 @@ def _event_items(ev: EventObs, D, T, S, mask, cand, grid, cfg: SearchConfig, pc:
                     for dsh in pc.refine_shift_s:
                         sh = shift[sel] + dsh
                         g = _exact_g_batch(traj, t[None, :] + sh[:, None], xs, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere)
-                        c = _robust_cost_batch(f, g, w, cfg.sigma_hz)[0]
+                        c = _robust_cost_batch(f, g, w, cfg.sigma_hz, t, cfg.f0_drift_sigma)[0]
                         better = c < best
                         best = np.where(better, c, best)
                         bsh = np.where(better, sh, bsh)
@@ -428,7 +428,7 @@ def support_events(
             t_abs = t[None, :] + shift_s + deltas[:, None]
             if t_abs.max() + 5.0 < tj.t_min or t_abs.min() - 80.0 > tj.t_max:
                 continue
-            c = _robust_cost_batch(f, _exact_g_batch(tj, t_abs, xs, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere), w, cfg.sigma_hz)[0]
+            c = _robust_cost_batch(f, _exact_g_batch(tj, t_abs, xs, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere), w, cfg.sigma_hz, t, cfg.f0_drift_sigma)[0]
             j = int(np.argmin(c))
             if np.isfinite(c[j]):
                 res.append((float(c[j]), k, float(deltas[j])))
@@ -466,7 +466,7 @@ def uncertainty_region(
         cs = []
         for (t, f, w), tr in zip(prep, tracks):
             t_abs = np.broadcast_to(t[None, :] + shift_s + dl, (xs.shape[0], t.size)).copy()
-            cs.append(_robust_cost_batch(f, _exact_g_batch(tr.trajectory, t_abs, xs, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere), w, cfg.sigma_hz)[0])
+            cs.append(_robust_cost_batch(f, _exact_g_batch(tr.trajectory, t_abs, xs, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere), w, cfg.sigma_hz, t, cfg.f0_drift_sigma)[0])
         best = np.minimum(best, np.mean(cs, axis=0))
     return offs, best.reshape(offs.size, offs.size)
 

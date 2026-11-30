@@ -133,6 +133,7 @@ class SearchConfig:
     c: float = SPEED_OF_SOUND
     atmosphere: object | None = None  # AtmosphereProfile (viento y temperatura por altura, D-042); si está, sustituye a c, wind y lapse_k en el modelo
     wind: tuple = (0.0, 0.0, 0.0)  # viento uniforme (E, N, U) en m/s; (0,0,0) = sin viento (D-040)
+    f0_drift_sigma: float = 0.0  # >0: f0 con pendiente lineal a ~ N(0, σ²) (fracción por 10 s; régimen del motor, D-043); 0 = f0 constante
     lapse_k: float = 0.0  # gradiente de la velocidad del sonido con la altura (m/s por m); 0 = homogéneo; SOUND_LAPSE_PER_M ≈ 0.0039 (D-039)
     cpa_dt_s: float = 0.5
     cpa_dt_grid_s: float = 2.0  # muestreo del CPA en la etapa 1 (rejilla completa); el refinado usa cpa_dt_s
@@ -230,9 +231,14 @@ def _robust_cost(f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float) -> t
 
 
 def _robust_cost_batch(
-    f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float
+    f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float, t: np.ndarray | None = None, drift_sigma: float = 0.0
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Como `_robust_cost` pero para m desfases a la vez: g es (m, n) con NaN. Devuelve (coste, rms, f0*) de tamaño m."""
+    """Como `_robust_cost` pero para m desfases a la vez: g es (m, n) con NaN. Devuelve (coste, rms, f0*) de tamaño m.
+
+    Con `drift_sigma` > 0 y los tiempos `t` del evento, f0 puede variar linealmente (régimen del motor, D-043):
+    f = f0·(1 + a·(t − t_med)/10 s)·g con a ~ N(0, drift_sigma²) (fracción por 10 s). Es lineal en (β0, β1 = f0·a): se resuelve en
+    forma cerrada (2×2 por fila) con IRLS soft-L1 y una penalización (β1/(f0·σ_a))² que evita que la pendiente absorba la geometría.
+    """
     ok = np.isfinite(g)
     gz = np.where(ok, g, 0.0)
     wm = w[None, :] * ok
@@ -242,10 +248,26 @@ def _robust_cost_batch(
         r = (f[None, :] - f0[:, None] * gz) / sigma
         wr = wm / np.sqrt(1.0 + r * r)
         f0 = (wr * f[None, :] * gz).sum(1) / np.maximum((wr * gz * gz).sum(1), eps)
-    r = (f[None, :] - f0[:, None] * gz) / sigma
+    pen = 0.0
+    model = f0[:, None] * gz
+    if drift_sigma > 0.0 and t is not None:
+        tau = (t - np.sum(w * t) / np.sum(w)) / 10.0
+        h = gz * tau[None, :]
+        lam = (sigma / (np.maximum(f0, 1.0) * drift_sigma)) ** 2
+        wr = wm / np.sqrt(1.0 + ((f[None, :] - model) / sigma) ** 2)
+        for _ in range(3):
+            sgg, sgh, shh = (wr * gz * gz).sum(1), (wr * gz * h).sum(1), (wr * h * h).sum(1) + lam
+            sfg, sfh = (wr * f[None, :] * gz).sum(1), (wr * f[None, :] * h).sum(1)
+            det = np.maximum(sgg * shh - sgh * sgh, eps)
+            b0, b1 = (sfg * shh - sfh * sgh) / det, (sgg * sfh - sgh * sfg) / det
+            model = b0[:, None] * gz + b1[:, None] * h
+            wr = wm / np.sqrt(1.0 + ((f[None, :] - model) / sigma) ** 2)
+        f0 = b0
+        pen = (b1 / (np.maximum(b0, 1.0) * drift_sigma)) ** 2
+    r = (f[None, :] - model) / sigma
     rho_bad = 2.0 * (np.sqrt(1.0 + 25.0**2) - 1.0)
-    cost = ((wm * 2.0 * (np.sqrt(1.0 + r * r) - 1.0)).sum(1) + (w[None, :] * ~ok).sum(1) * rho_bad) / w.sum()
-    rms = np.sqrt((wm * (f[None, :] - f0[:, None] * gz) ** 2).sum(1) / np.maximum(wm.sum(1), eps))
+    cost = ((wm * 2.0 * (np.sqrt(1.0 + r * r) - 1.0)).sum(1) + (w[None, :] * ~ok).sum(1) * rho_bad + pen) / w.sum()
+    rms = np.sqrt((wm * (f[None, :] - model) ** 2).sum(1) / np.maximum(wm.sum(1), eps))
     cost = np.where(ok.sum(1) >= 5, cost, np.inf)
     return cost, rms, f0
 
@@ -297,7 +319,7 @@ def score_tuple(
         for i in range(n):
             gt, gg = grids[i]
             g = np.interp(ti[i][None, :] + deltas[:, None], gt, gg)
-            c_i, r_i, f_i = _robust_cost_batch(events[i].f, g, events[i].w, cfg.sigma_hz)
+            c_i, r_i, f_i = _robust_cost_batch(events[i].f, g, events[i].w, cfg.sigma_hz, events[i].t, cfg.f0_drift_sigma)
             costs.append(c_i)
             rms.append(r_i)
             f0s.append(f_i)
