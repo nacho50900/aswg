@@ -24,13 +24,28 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field, replace
 
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
+from scipy.spatial import cKDTree
 
 from aswg.adsb.aircraft_types import is_propeller_candidate
 from aswg.adsb.flights import FlightTrack
 from aswg.audio.fit import linear_doppler
 from aswg.search.cpa import cpa_points
-from aswg.search.locate import Candidate, EventObs, SearchConfig, _robust_cost_batch, locate, make_grid
+from aswg.search.locate import Candidate, EventObs, SearchConfig, locate, make_grid
+from aswg.search.locate import _robust_cost_batch as _rcb_raw
+
+_UNCOV = [None]  # uncov_sigma de la última llamada a prescreen (si `SearchConfig` lo define); None = comportamiento por defecto
+
+
+def _robust_cost_batch(f, g, w, sigma, t=None, drift=0.0):
+    """Envoltorio de `locate._robust_cost_batch` que reenvía `cfg.uncov_sigma` cuando existe."""
+    if _UNCOV[0] is None:
+        return _rcb_raw(f, g, w, sigma, t, drift)
+    return _rcb_raw(f, g, w, sigma, t, drift, _UNCOV[0])
 
 
 @dataclass
@@ -53,6 +68,20 @@ class PrescreenConfig:
     # mejor (rareza del ajuste: los eventos casi planos los explican miles de hipótesis); "cost": media de los costes
     override_ranges: bool = False  # ignora d_range/v_range de los eventos y usa los amplios (los del ajuste rectilíneo excluyeron
     # al PC12 real: d 6111 m)
+    refine_frac: float = 0.10  # >0: afinado por búsqueda de patrones (posición continua + desfase) de TODOS los triples en una ronda y, de los
+    # mejores `refine_frac`, de `refine_rounds` rondas con radio adaptativo. Sustituye al corte `refine_top`: con la rejilla de 1000 m el coste
+    # grueso en la celda más cercana a la verdad (a ~500 m) es 13-28 frente a 0.04-0.17 exacto, y el vuelo plantado quedaba fuera del top
+    # `refine_top` (rango grueso 7000-23000 de 40000 en 6 de 9 eventos). 0 = comportamiento anterior (refine_top, rejilla fija).
+    refine_rounds: int = 12
+    workers: int = 0  # hilos para procesar eventos en paralelo (numpy libera el GIL); 0 = automático (nº de núcleos), 1 = en serie
+    refine_r0_frac: float = 0.3  # radio inicial (fracción de step_m) del afinado adaptativo; se reduce a la mitad cuando una ronda no mejora
+    refine_ds0_s: float = 2.0  # paso inicial de desfase del afinado adaptativo
+    refine_first_points: int = 8  # puntos del ridge de la ronda sobre todos los triples (barata); el resto usa n_points
+    items_per_flight: int = 12  # con el afinado continuo, máximo de mínimos locales DISTINTOS que se conservan por (evento, vuelo); 0 = todos
+    item_sep_m: float = 600.0  # separación mínima entre dos mínimos locales del mismo vuelo
+    pair_dist_pen: float = 0.0  # al elegir, por (i, j, a, b), entre hipótesis de coste casi igual (valles planos), se prefiere la de posiciones más cercanas: coste + pen·d/km
+    pair_dist_m: float = 2000.0  # dos hipótesis (eventos distintos) son coherentes si sus posiciones afinadas distan <= esto (con audio real cada evento se ajusta
+    # ~1 km hacia un lado por el error del modelo: c, viento, atmósfera) y sus desfases son compatibles; la posición común la fija luego locate con la pareja
     broad_d: tuple = (100.0, 8000.0)
     broad_v: tuple = (15.0, 260.0)
     support_weight: float = 0.0  # orden: coste - support_weight · n_support. 0 = solo informativo: con señuelos coincidentes\n    # (estrés sintético, D-036) un peso 0.1-0.5 empeoraba el rango de la pareja verdadera de ~2 a 10-240
@@ -182,12 +211,49 @@ def with_steepest_anchor(events: list[EventObs], sigma_s: float = 6.0) -> list[E
     return [replace(e, t_cpa=steepest_anchor(e), t_sigma=min(float(e.t_sigma), sigma_s)) for e in events]
 
 
+
+def _pattern_search(cand, ev, ia, X, shift, cost, sel, r0, ds0, n_round, cfg, pc, n_pts, adaptive, blk=20000):
+    """Búsqueda de patrones (3x3 posiciones E/N x 3 desfases) sobre los triples `sel`; actualiza X, shift y cost in situ.
+    Con `adaptive` el radio y el paso de desfase se reducen a la mitad solo en los triples cuya ronda no mejoró."""
+    idx = np.unique(np.linspace(0, ev.t.size - 1, min(n_pts, ev.t.size)).round().astype(int))
+    t, f, w = ev.t[idx], ev.f[idx], ev.w[idx]
+    sel = sel[np.argsort(ia[sel], kind="stable")]
+    if sel.size == 0:
+        return
+    unit = np.array([[dx, dy, 0.0] for dx in (-1.0, 0.0, 1.0) for dy in (-1.0, 0.0, 1.0)])
+    b = np.flatnonzero(np.diff(ia[sel])) + 1
+    for lo, hi in zip(np.concatenate([[0], b]), np.concatenate([b, [sel.size]])):
+        traj = cand[int(ia[sel[lo]])].trajectory
+        for s0 in range(lo, hi, blk):
+            sl = sel[s0 : min(s0 + blk, hi)]
+            x, sg, c0 = X[sl].copy(), shift[sl].copy(), cost[sl].copy()
+            r, ds = np.full(sl.size, float(r0)), np.full(sl.size, float(ds0))
+            for _ in range(n_round):
+                bx, bs, bc = x.copy(), sg.copy(), c0.copy()
+                for u in unit:
+                    x2 = x + u[None, :] * r[:, None]
+                    for d in (-1.0, 0.0, 1.0):
+                        s2 = sg + d * ds
+                        g = _exact_g_batch(traj, t[None, :] + s2[:, None], x2, cfg.c, lapse=cfg.lapse_k, wind=cfg.wind_vec, atmos=cfg.atmosphere)
+                        c = _robust_cost_batch(f, g, w, cfg.sigma_hz, t, cfg.f0_drift_sigma)[0]
+                        better = c < bc
+                        bc = np.where(better, c, bc)
+                        bx = np.where(better[:, None], x2, bx)
+                        bs = np.where(better, s2, bs)
+                improved = bc < c0 - 1e-9
+                x, sg, c0 = bx, bs, bc
+                if adaptive:
+                    r = np.where(improved, r, 0.5 * r)
+                    ds = np.where(improved, ds, 0.5 * ds)
+            X[sl], shift[sl], cost[sl] = x, sg, c0
+
+
 def _event_items(ev: EventObs, D, T, S, mask, cand, grid, cfg: SearchConfig, pc: PrescreenConfig):
     """(vuelo, celda, coste, logp, n_hipótesis, desfase) de los triples que pasan el filtro geométrico y tienen coste <= max_cost.
     `desfase` = grabación→UTC con el que mejor ajusta cada hipótesis (T - ancla + δ): es lo que se compara entre eventos."""
     ia, ig = np.nonzero(mask)
     if ia.size == 0:
-        return ia, ig, np.empty(0), np.empty(0), 0, np.empty(0)
+        return ia, ig, np.empty(0), np.empty(0), 0, np.empty(0), np.empty((0, 3))
     idx = np.unique(np.linspace(0, ev.t.size - 1, min(pc.n_points, ev.t.size)).round().astype(int))
     t, f, w = ev.t[idx], ev.f[idx], ev.w[idx]
     anchors = event_anchors(ev) if pc.model == "exact" else [float(ev.t_cpa)]
@@ -215,7 +281,14 @@ def _event_items(ev: EventObs, D, T, S, mask, cand, grid, cfg: SearchConfig, pc:
                         best = np.where(better, c, best)
                         bshift = np.where(better, sh, bshift)
                 cost[sl], shift[sl] = best, bshift
-        if pc.refine_top > 0:
+        X = grid[ig].copy()
+        if pc.refine_frac > 0:
+            allidx = np.arange(ia.size)
+            _pattern_search(cand, ev, ia, X, shift, cost, allidx, 0.5 * cfg.step_m, pc.delta_step_s, 1, cfg, pc, pc.refine_first_points, False)
+            n_top = min(ia.size, max(int(round(pc.refine_frac * ia.size)), 200))
+            top = np.argsort(cost, kind="stable")[:n_top]
+            _pattern_search(cand, ev, ia, X, shift, cost, top, pc.refine_r0_frac * cfg.step_m, pc.refine_ds0_s, pc.refine_rounds, cfg, pc, pc.n_points, True)
+        elif pc.refine_top > 0:
             top = np.argsort(cost, kind="stable")[: pc.refine_top]
             top = top[np.isfinite(cost[top])]
             top = top[np.argsort(ia[top], kind="stable")]
@@ -250,11 +323,83 @@ def _event_items(ev: EventObs, D, T, S, mask, cand, grid, cfg: SearchConfig, pc:
                 best = np.minimum(best, _cost_rows(f, g, w, cfg.sigma_hz))
             cost[sl] = best
         shift = T[ia, ig] - ev.t_cpa
+        X = grid[ig].copy()
     keep = cost <= pc.max_cost
     n_all = int(mask.sum())
     srt = np.sort(cost[np.isfinite(cost)])
     logp = np.log10((np.searchsorted(srt, cost[keep], side="right") + 1.0) / max(n_all, 1))
-    return ia[keep], ig[keep], cost[keep], logp, n_all, shift[keep]
+    out = (ia[keep], ig[keep], cost[keep], logp, n_all, shift[keep], X[keep])
+    return _thin_items(out, pc) if (pc.refine_frac > 0 and pc.items_per_flight > 0) else out
+
+
+def _thin_items(r, pc):
+    """Tras el afinado continuo cientos de hipótesis por vuelo convergen al mismo mínimo (y los eventos casi planos las explican casi todas).
+    Se conservan, por vuelo, los `items_per_flight` mejores mínimos separados >= item_sep_m (idempotente)."""
+    ia, ig, co, lp, n_all, sh, X = r
+    if ia.size == 0:
+        return r
+    o = np.lexsort((co, ia))
+    ia_o, X_o = ia[o], X[o]
+    b = np.flatnonzero(np.diff(ia_o)) + 1
+    sel = []
+    for lo, hi in zip(np.concatenate([[0], b]), np.concatenate([b, [ia_o.size]])):
+        rem = np.arange(lo, hi)
+        for _ in range(pc.items_per_flight):
+            if rem.size == 0:
+                break
+            k = rem[0]
+            sel.append(k)
+            d = np.hypot(X_o[rem, 0] - X_o[k, 0], X_o[rem, 1] - X_o[k, 1])
+            rem = rem[d > pc.item_sep_m]
+    idx = o[np.array(sel, dtype=int)]
+    return ia[idx], ig[idx], co[idx], lp[idx], n_all, sh[idx], X[idx]
+
+
+def _pairs_kd(events, allowed, t_cpa, ev_a, fl_a, ce_a, co_a, lp_a, s_a, X_a, S, T, cfg, pc):
+    """Parejas coherentes con posición CONTINUA: hipótesis (evento, vuelo, posición afinada, desfase) de dos eventos distintos con
+    vuelos distintos, a <= pair_dist_m una de otra y con desfases compatibles (±tol + d/v). Sustituye a la coincidencia por
+    celda (con posiciones afinadas dos eventos sobre la misma posición caen en celdas distintas cerca de las fronteras)."""
+    n_ev = len(events)
+    dist_tol = pc.pair_dist_m
+    base = max(cfg.offset_tol_s, 2.0 * np.hypot(0.5, 0.5))
+    iv_a = 1.0 / np.maximum(S[fl_a, ce_a], 1.0)
+    by_ev = [np.flatnonzero(ev_a == e) for e in range(n_ev)]
+    trees = [cKDTree(X_a[ix, :2]) if ix.size else None for ix in by_ev]
+    rows = []
+    for e1 in range(n_ev):
+        for e2 in range(e1 + 1, n_ev):
+            if not allowed[e1, e2] or trees[e1] is None or trees[e2] is None:
+                continue
+            i, j = (e1, e2) if t_cpa[e1] <= t_cpa[e2] else (e2, e1)
+            pr = trees[i].sparse_distance_matrix(trees[j], dist_tol, output_type="ndarray")
+            if pr.size == 0:
+                continue
+            ki, mj, dd = by_ev[i][pr["i"]], by_ev[j][pr["j"]], pr["v"]
+            ok = (fl_a[ki] != fl_a[mj]) & (np.abs(s_a[ki] - s_a[mj]) <= base + dd * (iv_a[ki] + iv_a[mj]))
+            ki, mj, dd = ki[ok], mj[ok], dd[ok]
+            if ki.size == 0:
+                continue
+            cost = 0.5 * (co_a[ki] + co_a[mj])
+            o = np.argsort(cost + pc.pair_dist_pen * dd / 1000.0, kind="stable")
+            ki, mj, cost = ki[o], mj[o], cost[o]
+            key = fl_a[ki].astype(np.int64) * 1_000_000 + fl_a[mj]
+            _, first = np.unique(key, return_index=True)
+            for q in first:
+                k, m = int(ki[q]), int(mj[q])
+                a, b = int(fl_a[k]), int(fl_a[m])
+                xm, ym = 0.5 * (X_a[k, 0] + X_a[m, 0]), 0.5 * (X_a[k, 1] + X_a[m, 1])
+                logp = float(lp_a[k] + lp_a[m])
+                score = logp if pc.rank_by == "evidence" else float(cost[q])
+                rows.append((i, j, a, b, int(ce_a[k]), float(cost[q]), 0.5 * (s_a[k] + s_a[m]), 0, score, logp, float(T[a, ce_a[k]] - s_a[k]), float(T[b, ce_a[m]] - s_a[m]), xm, ym))
+    # apoyo (informativo): terceros eventos con una hipótesis cerca en posición y desfase, solo para las mejores filas
+    if rows and pc.top_pairs > 0:
+        order = sorted(range(len(rows)), key=lambda q: rows[q][8])[: max(3 * pc.top_pairs, 300)]
+        for q in order:
+            i, j, a, b, g, c, sp, _, sc, lg, t1, t2, xm, ym = rows[q]
+            sup_r = 1.5 * dist_tol  # la posición de la pareja es la media de dos posiciones afinadas (cada una hasta dist_tol del otro): el apoyo necesita más holgura
+            near = (np.hypot(X_a[:, 0] - xm, X_a[:, 1] - ym) <= sup_r) & (np.abs(s_a - sp) <= base + sup_r * iv_a) & (ev_a != i) & (ev_a != j)
+            rows[q] = (i, j, a, b, g, c, sp, int(np.unique(ev_a[near]).size), sc, lg, t1, t2, xm, ym)
+    return rows
 
 
 def prescreen(
@@ -262,9 +407,11 @@ def prescreen(
     tracks: list[FlightTrack],
     cfg: SearchConfig | None = None,
     pc: PrescreenConfig | None = None,
+    progress=None,
 ) -> PrescreenResult:
     """Ordena las parejas de eventos por coherencia con ADS-B. `events` puede tener cualquier número (≥ 2) y orden."""
     cfg, pc = cfg or SearchConfig(), pc or PrescreenConfig()
+    _UNCOV[0] = getattr(cfg, "uncov_sigma", None)
     t_start = time.time()
     if cfg.candidate_classes is not None:
         cand = [t for t in tracks if t.engine_class in cfg.candidate_classes]
@@ -282,12 +429,29 @@ def prescreen(
     stats["t_stage1_s"] = round(time.time() - t_start, 1)
 
     # --- coste barato por evento
-    ev_l, fl_l, ce_l, co_l, lp_l, sh_l, kept = [], [], [], [], [], [], []
+    ev_l, fl_l, ce_l, co_l, lp_l, sh_l, x_l, kept = [], [], [], [], [], [], [], []
     event_best = np.full(n_ev, np.inf)
-    for i, ev in enumerate(events):
+    def _one(i):
+        ev = events[i]
         d_rng, v_rng = (pc.broad_d, pc.broad_v) if pc.override_ranges else (ev.d_range, ev.v_range)
         mask = V & (D >= d_rng[0] - h) & (D <= d_rng[1] + h) & (S >= v_rng[0]) & (S <= v_rng[1])
-        ia, ig, co, lp, n_all, shf = _event_items(ev, D, T, S, mask, cand, grid, cfg, pc)
+        r = _event_items(ev, D, T, S, mask, cand, grid, cfg, pc)
+        if progress is not None:  # progress(eventos_terminados, total); si lanza (cancelación) la excepción sube a quien llamó
+            with lock:
+                done[0] += 1
+                k = done[0]
+            progress(k, n_ev)
+        return r
+
+    done, lock = [0], threading.Lock()
+    n_workers = max(1, min(pc.workers or (os.cpu_count() or 1), n_ev))
+    stats["workers"] = n_workers
+    if n_workers > 1:
+        with ThreadPoolExecutor(n_workers) as ex:
+            results = list(ex.map(_one, range(n_ev)))
+    else:
+        results = [_one(i) for i in range(n_ev)]
+    for i, (ia, ig, co, lp, n_all, shf, xs_e) in enumerate(results):
         if co.size:
             event_best[i] = float(co.min())
         ev_l.append(np.full(ia.size, i))
@@ -296,8 +460,10 @@ def prescreen(
         co_l.append(co)
         lp_l.append(lp)
         sh_l.append(shf)
+        x_l.append(xs_e)
         kept.append((ia, ig, co, lp, n_all))
     ev_a, fl_a, ce_a, co_a, lp_a, s_a = (np.concatenate(x) if x else np.empty(0) for x in (ev_l, fl_l, ce_l, co_l, lp_l, sh_l))
+    X_a = np.concatenate(x_l) if x_l else np.empty((0, 3))
     stats["n_items"] = int(ev_a.size)
     stats["t_costs_s"] = round(time.time() - t_start, 1)
     if ev_a.size < 2:
@@ -312,50 +478,53 @@ def prescreen(
             short = min(np.ptp(events[i].t), np.ptp(events[j].t))
             allowed[i, j] = allowed[j, i] = abs(t_cpa[i] - t_cpa[j]) >= pc.min_event_gap_s and (hi - lo) < 0.5 * short
     stats["n_event_pairs_allowed"] = int((allowed.sum() - n_ev) // 2)
-    sg_a = np.full(ev_a.size, 0.5 * pc.delta_step_s if pc.model == "exact" else 0.0) + (0.0 if pc.model == "exact" else t_sig[ev_a])  # incertidumbre del desfase ajustado
-    iv_a = 1.0 / np.maximum(S[fl_a, ce_a], 1.0)
-    order = np.lexsort((s_a, ce_a))
-    ev_s, fl_s, ce_s, co_s, s_s, sg_s, iv_s, lp_s = (x[order] for x in (ev_a, fl_a, ce_a, co_a, s_a, sg_a, iv_a, lp_a))
-    bounds = np.flatnonzero(np.diff(ce_s)) + 1
-    starts, ends = np.concatenate([[0], bounds]), np.concatenate([bounds, [ce_s.size]])
-    tol_max = max(cfg.offset_tol_s, 2.0 * np.hypot(sg_s.max(), sg_s.max())) + 2.0 * h * iv_s.max()
+    if pc.refine_frac > 0:
+        rows = _pairs_kd(events, allowed, t_cpa, ev_a, fl_a, ce_a, co_a, lp_a, s_a, X_a, S, T, cfg, pc)
+    else:
+        sg_a = np.full(ev_a.size, 0.5 * pc.delta_step_s if pc.model == "exact" else 0.0) + (0.0 if pc.model == "exact" else t_sig[ev_a])  # incertidumbre del desfase ajustado
+        iv_a = 1.0 / np.maximum(S[fl_a, ce_a], 1.0)
+        order = np.lexsort((s_a, ce_a))
+        ev_s, fl_s, ce_s, co_s, s_s, sg_s, iv_s, lp_s = (x[order] for x in (ev_a, fl_a, ce_a, co_a, s_a, sg_a, iv_a, lp_a))
+        bounds = np.flatnonzero(np.diff(ce_s)) + 1
+        starts, ends = np.concatenate([[0], bounds]), np.concatenate([bounds, [ce_s.size]])
+        tol_max = max(cfg.offset_tol_s, 2.0 * np.hypot(sg_s.max(), sg_s.max())) + 2.0 * h * iv_s.max()
 
-    # --- parejas coherentes dentro de cada celda
-    rows = []  # (i, j, a, b, celda, coste, desfase, apoyo, puntuación)
-    use_silence = cfg.audible_range_m > 0.0
-    for lo, hi in zip(starts, ends):
-        if hi - lo < 2 or ev_s[lo:hi].min() == ev_s[lo:hi].max():
-            continue
-        e, fl, s, sg, iv, co, lp = ev_s[lo:hi], fl_s[lo:hi], s_s[lo:hi], sg_s[lo:hi], iv_s[lo:hi], co_s[lo:hi], lp_s[lo:hi]
-        g = int(ce_s[lo])
-        up = np.searchsorted(s, s + tol_max, side="right")
-        for k in range(hi - lo):
-            m = slice(k + 1, up[k])
-            if m.start >= m.stop:
+        # --- parejas coherentes dentro de cada celda
+        rows = []  # (i, j, a, b, celda, coste, desfase, apoyo, puntuación)
+        use_silence = cfg.audible_range_m > 0.0
+        for lo, hi in zip(starts, ends):
+            if hi - lo < 2 or ev_s[lo:hi].min() == ev_s[lo:hi].max():
                 continue
-            ok = (e[m] != e[k]) & (fl[m] != fl[k]) & allowed[e[k], e[m]]
-            if not ok.any():
-                continue
-            tol = np.maximum(cfg.offset_tol_s, 2.0 * np.hypot(sg[k], sg[m])) + h * (iv[k] + iv[m])
-            ok &= np.abs(s[m] - s[k]) <= tol
-            for mm in np.flatnonzero(ok) + k + 1:
-                (i, a), (j, b) = ((e[k], fl[k]), (e[mm], fl[mm]))
-                if t_cpa[i] > t_cpa[j]:
-                    (i, a), (j, b) = (j, b), (i, a)
-                if use_silence:
-                    quiet = V[:, g] & (D[:, g] < cfg.audible_range_m - h)
-                    quiet &= (T[:, g] > T[a, g] + cfg.silence_guard_s) & (T[:, g] < T[b, g] - cfg.silence_guard_s)
-                    quiet[[a, b]] = False
-                    if quiet.any():
-                        continue
-                s_pair = 0.5 * (s[k] + s[mm])
-                near = np.abs(s - s_pair) <= cfg.offset_tol_s + 2.0 * sg + h * (iv + 0.5 * (iv[k] + iv[mm]))
-                sup = len(set(e[near].tolist()) - {int(e[k]), int(e[mm])})  # terceros eventos coherentes (celda y desfase)
-                cost = 0.5 * (co[k] + co[mm])
-                logp = float(lp[k] + lp[mm])
-                score = logp if pc.rank_by == "evidence" else cost - pc.support_weight * sup
-                tf = {int(e[k]): float(T[fl[k], g] - s[k]), int(e[mm]): float(T[fl[mm], g] - s[mm])}
-                rows.append((i, j, a, b, g, cost, s_pair, sup, score, logp, tf[int(i)], tf[int(j)]))
+            e, fl, s, sg, iv, co, lp = ev_s[lo:hi], fl_s[lo:hi], s_s[lo:hi], sg_s[lo:hi], iv_s[lo:hi], co_s[lo:hi], lp_s[lo:hi]
+            g = int(ce_s[lo])
+            up = np.searchsorted(s, s + tol_max, side="right")
+            for k in range(hi - lo):
+                m = slice(k + 1, up[k])
+                if m.start >= m.stop:
+                    continue
+                ok = (e[m] != e[k]) & (fl[m] != fl[k]) & allowed[e[k], e[m]]
+                if not ok.any():
+                    continue
+                tol = np.maximum(cfg.offset_tol_s, 2.0 * np.hypot(sg[k], sg[m])) + h * (iv[k] + iv[m])
+                ok &= np.abs(s[m] - s[k]) <= tol
+                for mm in np.flatnonzero(ok) + k + 1:
+                    (i, a), (j, b) = ((e[k], fl[k]), (e[mm], fl[mm]))
+                    if t_cpa[i] > t_cpa[j]:
+                        (i, a), (j, b) = (j, b), (i, a)
+                    if use_silence:
+                        quiet = V[:, g] & (D[:, g] < cfg.audible_range_m - h)
+                        quiet &= (T[:, g] > T[a, g] + cfg.silence_guard_s) & (T[:, g] < T[b, g] - cfg.silence_guard_s)
+                        quiet[[a, b]] = False
+                        if quiet.any():
+                            continue
+                    s_pair = 0.5 * (s[k] + s[mm])
+                    near = np.abs(s - s_pair) <= cfg.offset_tol_s + 2.0 * sg + h * (iv + 0.5 * (iv[k] + iv[mm]))
+                    sup = len(set(e[near].tolist()) - {int(e[k]), int(e[mm])})  # terceros eventos coherentes (celda y desfase)
+                    cost = 0.5 * (co[k] + co[mm])
+                    logp = float(lp[k] + lp[mm])
+                    score = logp if pc.rank_by == "evidence" else cost - pc.support_weight * sup
+                    tf = {int(e[k]): float(T[fl[k], g] - s[k]), int(e[mm]): float(T[fl[mm], g] - s[mm])}
+                    rows.append((i, j, a, b, g, cost, s_pair, sup, score, logp, tf[int(i)], tf[int(j)], grid[g, 0], grid[g, 1]))
     stats["n_pair_rows"] = len(rows)
     stats["t_pairs_s"] = round(time.time() - t_start, 1)
     if not rows:
@@ -367,8 +536,8 @@ def prescreen(
     _, first = np.unique(R[:, :4], axis=0, return_index=True)
     R = R[np.sort(first)][: pc.max_hits]
     all_hits = [
-        PairHit(int(i), int(j), int(a), int(b), (cand[int(a)].icao24, cand[int(b)].icao24), grid[int(g)].copy(), float(c), float(sh), int(sup), (float(t1), float(t2)), float(lg))
-        for i, j, a, b, g, c, sh, sup, _, lg, t1, t2 in R
+        PairHit(int(i), int(j), int(a), int(b), (cand[int(a)].icao24, cand[int(b)].icao24), np.array([xm, ym, grid[int(g), 2]]), float(c), float(sh), int(sup), (float(t1), float(t2)), float(lg))
+        for i, j, a, b, g, c, sh, sup, _, lg, t1, t2, xm, ym in R
     ]
     key = (lambda x: x.logp) if pc.rank_by == "evidence" else (lambda x: x.cost - pc.support_weight * x.n_support)
     hits = sorted(all_hits, key=key)[: pc.top_pairs]

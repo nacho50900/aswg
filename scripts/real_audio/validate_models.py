@@ -20,7 +20,7 @@ from aswg.adsb.trajectory import Trajectory  # noqa: E402
 from aswg.atmosphere import AtmosphereProfile  # noqa: E402
 from aswg.audio.curves import curve_steepness, curves_to_events, detect_curves  # noqa: E402
 from aswg.search.cpa import cpa_points  # noqa: E402
-from aswg.search.locate import SearchConfig, event_obs_from_event  # noqa: E402
+from aswg.search.locate import SearchConfig, _model_g, _robust_cost_batch, event_obs_from_event  # noqa: E402
 from aswg.search.prescreen import PrescreenConfig, prescreen, refine_hits  # noqa: E402
 from aswg.search.propagation import stratified_terms  # noqa: E402
 from aswg.sim.trajectories import straight_pass  # noqa: E402
@@ -40,6 +40,12 @@ ap.add_argument("--refine", type=int, default=8, help="parejas candidatas que se
 ap.add_argument("--world", choices=["strat", "homog"], default="strat")
 ap.add_argument("--models", default="ABCD")
 ap.add_argument("--k", type=float, default=2.0)
+ap.add_argument("--trust-ranges", action="store_true", help="usa los rangos d/v del ajuste rectilíneo (auto_pairs los ignora por defecto)")
+ap.add_argument("--uncov-sigma", type=float, default=25.0, help="ver auto_pairs.py: 25 = comportamiento actual; 2-3 tolera curvas fusionadas")
+ap.add_argument("--diag-pre", action="store_true", help="tras el preajuste (modelo A) muestra, por vuelo plantado, si sus mejores eventos superan max_cost / entran en la lista de parejas")
+ap.add_argument("--only-trial", type=int, default=None, help="con --diag-pre: solo ese intento (los demás se generan igual para conservar la semilla, pero sin preajuste)")
+ap.add_argument("--diag", action="store_true", help="solo detección: coste de cada vuelo plantado contra cada evento en la posición verdadera (segundos por intento, sin preajuste)")
+ap.add_argument("--legacy-refine", action="store_true", help="afinado antiguo (refine_top, rejilla fija) en vez de la búsqueda de patrones; sirve para comparar")
 ap.add_argument("--drift-sigma", type=float, default=0.006, help="σ de la pendiente de f0 (fracción por 10 s) del modelo")
 args = ap.parse_args()
 
@@ -52,7 +58,7 @@ t_w0, t_w1 = ts(args.window[0]), ts(args.window[1])
 classes = ("piston", "turboprop", "unknown", "jet")
 tracks = [q for q in tracks if q.t1 >= t_w0 and q.t0 <= t_w1 and q.engine_class in classes]
 rec_len, SR = t_w1 - t_w0, 2000
-cfg0 = SearchConfig(region_half_m=args.half, region_center_m=tuple(args.center), step_m=args.step, audible_range_m=0.0, candidate_classes=classes, uncertainty_pairs=2)
+cfg0 = SearchConfig(region_half_m=args.half, region_center_m=tuple(args.center), step_m=args.step, audible_range_m=0.0, candidate_classes=classes, uncertainty_pairs=2, uncov_sigma=args.uncov_sigma)
 MODELS = {"A": replace(cfg0), "B": replace(cfg0, f0_drift_sigma=args.drift_sigma), "C": replace(cfg0, atmosphere=PROF),
           "D": replace(cfg0, atmosphere=PROF, f0_drift_sigma=args.drift_sigma)}
 NAMES = {"A": "homogéneo, f0 cte", "B": "homogéneo + pendiente f0", "C": "estratificado, f0 cte", "D": "estratificado + pendiente f0"}
@@ -155,6 +161,28 @@ for trial in range(args.trials):
     truth = {pair[0][1].icao24, pair[1][1].icao24}
     cover = [any(e.t[0] - 40 <= tc - t_w0 <= e.t[-1] + 40 for e in obs_ev) for tc, _ in pair]
     info = f"[{trial}] cubren {cover} {sorted(truth)} ({pair[0][1].engine_class}/{pair[1][1].engine_class}, pendientes {slopes[0] * 100:+.2f}/{slopes[1] * 100:+.2f} %/10s) eventos {len(obs_ev)}"
+    def best_events(k, n=2):
+        out = []
+        for j, e in enumerate(obs_ev):
+            g = np.stack([_model_g(evs[k][0], e.t + dd, obs, cfg0.c, 0.0, None, None) for dd in np.arange(-4.0, 4.1, 1.0)])
+            out.append((float(np.min(_robust_cost_batch(e.f, g, e.w, cfg0.sigma_hz, None, 0.0, args.uncov_sigma)[0])), j))
+        return sorted(out)[:n]
+
+    if args.diag_pre and args.only_trial is not None and trial != args.only_trial:
+        continue
+    if args.diag:
+        print(info)
+        for k, (tc_k, q_k) in enumerate(pair):
+            res_k = []
+            for j, e in enumerate(obs_ev):
+                g = np.stack([_model_g(evs[k][0], e.t + dd, obs, cfg0.c, 0.0, None, None) for dd in np.arange(-4.0, 4.1, 1.0)])
+                c0 = _robust_cost_batch(e.f, g, e.w, cfg0.sigma_hz, None, 0.0, args.uncov_sigma)
+                c1 = _robust_cost_batch(e.f, g, e.w, cfg0.sigma_hz, e.t, args.drift_sigma, args.uncov_sigma)
+                res_k.append((float(np.min(c1[0])), float(np.min(c0[0])), float(c0[1][int(np.argmin(c0[0]))]), j, e))
+            res_k.sort()
+            for cB, cA, rmsA, j, e in res_k[:2]:
+                print(f"    {q_k.icao24} ({q_k.engine_class}, a={slopes[k] * 100:+.2f} %/10s) ← evento {j}: t {e.t[0]:.0f}-{e.t[-1]:.0f} s (CPA real {tc_k - t_w0:.0f}) f {e.f[0]:.0f}→{e.f[-1]:.0f} Hz | coste f0 cte {cA:.3f} (rms {rmsA:.1f} Hz) | con pendiente {cB:.3f}")
+        continue
     if len(obs_ev) < 2:
         print(info + " | <2 eventos", flush=True)
         rows.append(None)
@@ -162,7 +190,28 @@ for trial in range(args.trials):
     pre_res = {}
     for m in ("A", "B"):
         if (m == "A" and ("A" in args.models or "C" in args.models)) or (m == "B" and ("B" in args.models or "D" in args.models)):
-            pre_res[m] = prescreen(obs_ev, tracks, MODELS[m], PrescreenConfig(top_pairs=100))
+            pre_res[m] = prescreen(obs_ev, tracks, MODELS[m], PrescreenConfig(top_pairs=100, max_cost=3.0, override_ranges=not args.trust_ranges, max_hits=50000, refine_frac=0.0 if args.legacy_refine else 0.10))
+    if args.diag_pre:
+        r0 = pre_res.get("A") or next(iter(pre_res.values()))
+        idx = {q.icao24: i for i, q in enumerate(r0.tracks)}
+        print(info)
+        print(f"  preajuste: {r0.stats.get('n_event_pairs_allowed')} pares de eventos permitidos, {len(r0.all_hits)} parejas en la lista; max_cost {3.0}")
+        for k, (tc_k, q_k) in enumerate(pair):
+            i_tr = idx.get(q_k.icao24)
+            print(f"  {q_k.icao24} ({q_k.engine_class}): {'NO está entre los vuelos candidatos' if i_tr is None else 'candidato #' + str(i_tr)}")
+            for cexact, j in best_events(k):
+                e = obs_ev[j]
+                it = r0.items[j] if j < len(r0.items) else None
+                msg = "sin items"
+                if it is not None and i_tr is not None:
+                    fl, co = np.asarray(it[0]), np.asarray(it[2])
+                    m = fl == i_tr
+                    msg = f"pasa max_cost: mejor coste barato {co[m].min():.3f} ({int(m.sum())} celdas)" if m.any() else "NO pasa (geometría/rangos o coste barato > max_cost)"
+                print(f"     evento {j}: t {e.t[0]:.0f}-{e.t[-1]:.0f} s f {e.f[0]:.0f}→{e.f[-1]:.0f} Hz | coste exacto en la verdad {cexact:.3f} | preajuste: {msg} | mejor del evento {float(r0.event_best[j]):.3f}")
+        ev_k = [[j for _, j in best_events(k)] for k in range(2)]
+        hit = [h for h in r0.all_hits if set(h.icao24s) == truth]
+        print(f"  ¿la pareja plantada está en la lista? {'sí, ' + str(len(hit)) + ' variantes' if hit else 'no'}")
+        continue
     ref_obj = next(iter(pre_res.values()))
     score = lambda h: h.logp + args.k * h.cost  # noqa: E731
 

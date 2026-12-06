@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import json
 import os
+import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -159,6 +161,45 @@ JOBS: dict[str, dict] = {}
 _JOBS_LOCK = threading.Lock()
 _EXECUTOR = ThreadPoolExecutor(max_workers=1)  # una búsqueda a la vez: consume mucha CPU
 MAX_JOBS = 20
+CANCEL: set[str] = set()
+
+
+class JobCancelled(Exception):
+    pass
+
+
+def _jobs_dir() -> Path:
+    d = DATA_DIR.parent / "jobs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _persist(job_id: str) -> None:
+    try:
+        with _JOBS_LOCK:
+            j = dict(JOBS.get(job_id) or {})
+        if j:
+            (_jobs_dir() / f"{job_id}.json").write_text(json.dumps(j), encoding="utf-8")
+    except Exception:  # noqa: BLE001  (persistir es best-effort)
+        pass
+
+
+def _load_job(job_id: str) -> dict | None:
+    if not re.fullmatch(r"[0-9a-fA-F-]{8,40}", job_id):
+        return None
+    f = _jobs_dir() / f"{job_id}.json"
+    try:
+        return json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _progress_cb(job_id: str):
+    def cb(stage, frac):
+        if job_id in CANCEL:
+            raise JobCancelled()
+        _job_set(job_id, stage=stage, progress=float(frac))
+    return cb
 
 
 def _parse_utc(s: str | None) -> float | None:
@@ -228,9 +269,31 @@ def _auto_json(res: AutoResult, origin: tuple[float, float, float], type_by_icao
     }
 
 
+def _add_curves(out: dict, res, tracks, cfg, n: int = 3, max_pts: int = 140) -> None:
+    """Añade a las mejores candidatas la curva observada (ridge) y la del modelo en la posición de `locate` (f0·g), por evento. Best-effort."""
+    from aswg.search.locate import _model_g
+    try:
+        for item, r in zip(out["candidates"][:n], res.ranked):
+            c, curves = r.cand, []
+            for k, (ic, e) in enumerate(zip(c.icao24s, (r.hit.ev_i, r.hit.ev_j))):
+                ob = res.obs[e]
+                trs = [t for t in tracks if t.icao24 == ic]
+                tr = min(trs, key=lambda t: abs(0.5 * (t.t0 + t.t1) - c.heard_cpa[k]))
+                idx = np.unique(np.linspace(0, ob.t.size - 1, min(max_pts, ob.t.size)).round().astype(int))
+                g = _model_g(tr.trajectory, ob.t[idx] + c.shift_s + c.delta_s, c.x_enu, cfg.c, cfg.lapse_k, cfg.wind_vec, res.atmosphere)
+                fm = c.f0_hz[k] * np.asarray(g, float)
+                curves.append({"icao24": ic, "t": [float(x) for x in ob.t[idx]], "f_obs": [float(x) for x in ob.f[idx]],
+                               "f_model": [float(x) if np.isfinite(x) else None for x in fm]})
+            item["curves"] = curves
+    except Exception:  # noqa: BLE001  (las gráficas son opcionales)
+        pass
+
+
 def _run_auto_job(job_id: str, y: np.ndarray, sr: int, adsb_path: Path, origin: tuple[float, float, float], cfg: SearchConfig,
                   w0: float | None, w1: float | None, weather=None) -> None:
     try:
+        if job_id in CANCEL:
+            raise JobCancelled()
         _job_set(job_id, status="running", stage="Cargando ADS-B", progress=0.0)
         table = load_csv(adsb_path)
         types = load_type_table(TYPES_FILE) if TYPES_FILE.is_file() else SEED_TYPES
@@ -239,11 +302,17 @@ def _run_auto_job(job_id: str, y: np.ndarray, sr: int, adsb_path: Path, origin: 
             tracks = [t for t in tracks if t.t1 >= w0]
         if w1 is not None:
             tracks = [t for t in tracks if t.t0 <= w1]
-        res = auto_locate(y, sr, tracks, cfg, AutoConfig(weather=weather), progress=lambda st, fr: _job_set(job_id, stage=st, progress=float(fr)))
+        res = auto_locate(y, sr, tracks, cfg, AutoConfig(weather=weather), progress=_progress_cb(job_id))
         out = _auto_json(res, origin, {t.icao24: t.type_code for t in tracks})
+        _add_curves(out, res, tracks, cfg)
         _job_set(job_id, status="done", stage="Terminado", progress=1.0, result=out)
+    except JobCancelled:
+        _job_set(job_id, status="cancelled", stage="Cancelado")
     except Exception as e:  # noqa: BLE001
         _job_set(job_id, status="error", error=f"{type(e).__name__}: {e}")
+    finally:
+        _persist(job_id)
+        CANCEL.discard(job_id)
 
 
 @app.post("/auto-locate")
@@ -283,7 +352,7 @@ async def auto_locate_endpoint(
     job_id = uuid.uuid4().hex
     with _JOBS_LOCK:
         while len(JOBS) >= MAX_JOBS:
-            old = next((k for k, v in JOBS.items() if v["status"] in ("done", "error")), None)
+            old = next((k for k, v in JOBS.items() if v["status"] in ("done", "error", "cancelled")), None)
             if old is None:
                 raise HTTPException(429, "demasiados trabajos en curso; espera a que termine alguno")
             del JOBS[old]
@@ -301,5 +370,33 @@ def get_job(job_id: str) -> dict:
     with _JOBS_LOCK:
         job = JOBS.get(job_id)
         if job is None:
-            raise HTTPException(404, "trabajo desconocido (¿reiniciaste el servidor?)")
+            job = _load_job(job_id)
+        if job is None:
+            raise HTTPException(404, "trabajo desconocido")
         return dict(job)
+
+
+@app.delete("/jobs/{job_id}")
+def cancel_job(job_id: str) -> dict:
+    """Cancelación cooperativa: el trabajo se detiene en la siguiente actualización de progreso (al acabar el evento en curso)."""
+    with _JOBS_LOCK:
+        job = JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(404, "trabajo desconocido")
+        if job["status"] in ("done", "error", "cancelled"):
+            return {"status": job["status"]}
+        CANCEL.add(job_id)
+    return {"status": "cancelling"}
+
+
+@app.get("/datasets")
+def datasets() -> list[dict]:
+    """Ficheros ADS-B disponibles dentro de ASWG_DATA_DIR."""
+    return [{"name": f.name, "mb": round(f.stat().st_size / 1e6, 1)} for f in sorted(DATA_DIR.glob("*")) if f.is_file() and f.suffix.lower() in (".csv", ".gz", ".parquet")]
+
+
+_UI = os.environ.get("ASWG_FRONTEND_DIR")
+if _UI and Path(_UI).is_dir():  # imagen Docker: la API sirve también la interfaz en "/"
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/", StaticFiles(directory=_UI, html=True), name="ui")

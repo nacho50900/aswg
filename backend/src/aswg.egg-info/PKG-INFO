@@ -1,0 +1,22 @@
+Metadata-Version: 2.4
+Name: aswg
+Version: 0.1.0
+Summary: Geolocalización de audio/vídeo mediante curvas Doppler de aviones (ADS-B + DEM).
+Requires-Python: >=3.10
+Requires-Dist: numpy>=1.26
+Requires-Dist: scipy>=1.11
+Requires-Dist: fastapi>=0.110
+Requires-Dist: uvicorn>=0.29
+Requires-Dist: pydantic>=2.6
+Requires-Dist: python-multipart>=0.0.9
+Requires-Dist: certifi
+Provides-Extra: data
+Requires-Dist: polars; extra == "data"
+Requires-Dist: duckdb; extra == "data"
+Requires-Dist: pyproj; extra == "data"
+Requires-Dist: rasterio; extra == "data"
+Requires-Dist: librosa; extra == "data"
+Requires-Dist: soundfile; extra == "data"
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Requires-Dist: httpx; extra == "dev"

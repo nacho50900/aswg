@@ -125,7 +125,8 @@ def auto_locate(
         warnings.append(f"{len(tracks)} vuelos candidatos: restringe la ventana horaria para acelerar y reducir falsas coincidencias")
 
     emit("Buscando parejas coherentes con ADS-B", 0.15)
-    res = prescreen(obs, tracks, cfg, PrescreenConfig(top_pairs=ac.top_pairs, override_ranges=True))
+    res = prescreen(obs, tracks, cfg, PrescreenConfig(top_pairs=ac.top_pairs, override_ranges=True),
+                    progress=lambda k, n: emit(f"Buscando parejas coherentes con ADS-B ({k}/{n} eventos)", 0.15 + 0.40 * k / n))
     stats.update(res.stats)
     hs = res.all_hits
     if not hs:

@@ -1,0 +1,8 @@
+services:
+  aswg:
+    build: .
+    ports: ["8000:8000"]
+    volumes:
+      - ./backend/data:/data          # processed/ (ADS-B), raw/ (tipos, atmósfera), jobs/ (resultados)
+    # cpus: "8"                       # limita los núcleos si hace falta; el preajuste usa todos los que vea
+    restart: unless-stopped

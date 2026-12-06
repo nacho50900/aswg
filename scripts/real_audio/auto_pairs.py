@@ -57,6 +57,10 @@ ap.add_argument("--support-cost", type=float, default=0.35, help="coste máximo 
 ap.add_argument("--support-shift", type=float, default=4.0, help="|δ| máximo (s) de un evento de apoyo: coherencia temporal con el desfase de la pareja")
 ap.add_argument("--support-min-drop", type=float, default=30.0, help="caída mínima (Hz) de un evento de apoyo: los casi planos los explica cualquier vuelo")
 ap.add_argument("--region-margin", type=float, default=0.30, help="margen de coste sobre el mínimo para la región plausible (heurístico: calibrado con UN caso real, donde la posición verdadera estaba +0.25 sobre el mínimo)")
+ap.add_argument("--f0-drift", type=float, default=0.006, help="σ de la pendiente lineal de f0 (fracción por 10 s; régimen del motor, D-043). 0 = f0 constante")
+ap.add_argument("--uncov-sigma", type=float, default=25.0, help="residuo (σ) por punto de curva fuera de la cobertura del vuelo; 25 = casi descartar, 2-3 = tolerar curvas con un tramo ajeno")
+ap.add_argument("--no-drift-prescreen", action="store_true", help="no hace el segundo preajuste con pendiente de f0 (por defecto se hacen dos —sin y con pendiente— y se refina la unión de candidatas)")
+ap.add_argument("--atmosphere", action="store_true", help="usa la atmósfera estratificada (c y viento por altura, Open-Meteo a mitad de ventana) en refinado, locate y pasada final; el preajuste sigue homogéneo (rápido)")
 ap.add_argument("--no-mf", action="store_true", help="omite el paisaje de evidencia directa del espectrograma")
 ap.add_argument("--c", type=float, default=343.0, help="velocidad del sonido (m/s) del modelo; 331.3 + 0.606·T(°C); a altura el aire es más frío que en el suelo")
 ap.add_argument("--altitude-correction", action="store_true", help="DESCARTADA con datos reales (D-040: empeora, el PC12 a 5.5 km pide c≈338 y el modelo daba 321); solo para experimentos")
@@ -185,7 +189,7 @@ print(f"{len(tracks)} pistas en la ventana {args.window[0]}–{args.window[1]} U
 
 cfg = SearchConfig(
     region_half_m=args.half, region_center_m=tuple(args.center), step_m=args.step,
-    audible_range_m=0.0, candidate_classes=classes, uncertainty_pairs=2, c=args.c, lapse_k=SOUND_LAPSE_PER_M if args.altitude_correction else 0.0, wind=(args.wind[0], args.wind[1], 0.0),
+    audible_range_m=0.0, candidate_classes=classes, uncertainty_pairs=2, uncov_sigma=args.uncov_sigma, c=args.c, lapse_k=SOUND_LAPSE_PER_M if args.altitude_correction else 0.0, wind=(args.wind[0], args.wind[1], 0.0),
 )
 
 truth = set(args.truth.split(",")) if args.truth else None
@@ -231,6 +235,28 @@ if truth:
 
 t0 = time.time()
 res = prescreen(obs, tracks, cfg, PrescreenConfig(max_cost=args.max_cost, top_pairs=args.top_pairs, override_ranges=not args.trust_ranges, model=args.model, refine_top=args.refine_top))
+res_b = None
+if args.f0_drift > 0 and not args.no_drift_prescreen:  # D-043: segundo preajuste con pendiente de f0; sus mejores parejas se suman a las candidatas
+    t_b = time.time()
+    res_b = prescreen(obs, tracks, replace(cfg, f0_drift_sigma=args.f0_drift), PrescreenConfig(max_cost=args.max_cost, top_pairs=args.top_pairs, override_ranges=not args.trust_ranges, model=args.model, refine_top=args.refine_top))
+    print(f"prescreen con pendiente de f0: {time.time() - t_b:.0f} s", flush=True)
+cfg = replace(cfg, f0_drift_sigma=args.f0_drift)  # refinado, locate y pasada final con pendiente de f0
+
+if args.atmosphere:  # D-043: tras el preajuste (homogéneo, barato) el resto usa c y viento por altura
+    try:
+        from aswg.atmosphere import fetch_profile, profile_from_openmeteo
+
+        t_mid = 0.5 * (ts(args.window[0]) + ts(args.window[1]))
+        if args.weather_json:
+            import json as _j0
+
+            prof0 = profile_from_openmeteo(_j0.load(open(args.weather_json)), t_mid, source="open-meteo/archivo")
+        else:
+            prof0 = fetch_profile(origin[0], origin[1], t_mid, cache_dir=pathlib.Path(args.cache) / "atmosphere", insecure=True if args.insecure else None)
+        cfg = replace(cfg, atmosphere=prof0)
+        print(f"atmósfera estratificada activa (refinado en adelante): {prof0.source}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"(sin atmósfera estratificada: {type(e).__name__}: {e}); sigo con el modelo homogéneo", flush=True)
 print(f"prescreen {time.time() - t0:.0f} s | {res.stats}", flush=True)
 
 print("\nMejor coste barato por evento (inf = ningún vuelo lo explica):")
@@ -286,6 +312,17 @@ for h in by_comb[:8] + by_cost[:4] + by_ev[:4] + by_comb[8:args.refine]:
     if k_ not in seen and len(union) < args.refine:
         seen.add(k_)
         union.append(h)
+if res_b is not None:
+    from dataclasses import replace as _dr
+
+    key_ = lambda h: (h.ev_i, h.ev_j, h.tr_i, h.tr_j)  # noqa: E731
+    lb = {key_(h): h.logp for h in res_b.all_hits}
+    for h in sorted(res_b.all_hits, key=comb)[: max(3, args.refine // 3)]:
+        if key_(h) not in seen:
+            seen.add(key_(h))
+            union.append(h)
+    union = [_dr(h, logp=min(h.logp, lb.get(key_(h), h.logp))) for h in union]  # evidencia: la mejor de los dos preajustes
+    print(f"candidatas: {len(union)} (preajuste sin pendiente + {len(union) - min(args.refine, len(by_comb))} de la rama con pendiente)", flush=True)
 res.hits = union
 t0 = time.time()
 ref = refine_hits(res, obs, cfg, top=len(union))

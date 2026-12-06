@@ -1,115 +1,100 @@
 <!doctype html>
-<html lang="es">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ASWG</title>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-  <style>
-    :root { --bg:#fff; --fg:#1a1a1a; --mut:#666; --ok:#1a7f37; --bad:#b3261e; --line:#d0d0d0; }
-    @media (prefers-color-scheme: dark) { :root { --bg:#14161a; --fg:#e8e8e8; --mut:#9aa; --ok:#3fb950; --bad:#f2625a; --line:#333; } }
-    body { font-family: system-ui, sans-serif; background:var(--bg); color:var(--fg); max-width:60rem; margin:2rem auto; padding:0 1rem; }
-    label { display:block; margin:.4rem 0; } input { font:inherit; padding:.2rem .4rem; }
-    fieldset { border:1px solid var(--line); margin:1rem 0; } table { border-collapse:collapse; width:100%; font-size:.9rem; }
-    th, td { border-bottom:1px solid var(--line); padding:.25rem .4rem; text-align:left; } .mut { color:var(--mut); }
-    #map { height:420px; margin:1rem 0; border:1px solid var(--line); } #status.ok { color:var(--ok); } #status.bad { color:var(--bad); }
-  </style>
-</head>
-<body>
-  <h1>ASWG</h1>
-  <p class="mut">Geolocalización por curvas Doppler de aviones. API: <span id="status">comprobando…</span></p>
-  <form id="f">
-    <fieldset><legend>Grabación</legend>
-      <label>Audio WAV (si es vídeo/mp3: <code>ffmpeg -i entrada -ac 1 salida.wav</code>) <input type="file" name="audio" accept=".wav,audio/wav" required></label>
-    </fieldset>
-    <fieldset><legend>ADS-B y región</legend>
-      <label>Fichero ADS-B (en <code>backend/data/processed</code>) <input name="adsb_file" value="adsb.csv.gz" required></label>
-      <label>Centro lat <input name="lat0" type="number" step="any" required> lon <input name="lon0" type="number" step="any" required>
-        altura elipsoidal (m) <input name="h0" type="number" step="any" value="0"></label>
-      <label>Radio (m) <input name="region_half_m" type="number" value="15000"> paso (m) <input name="step_m" type="number" value="500"></label>
-    </fieldset>
-    <fieldset><legend>Modo automático (sin ventanas de tiempo ni bandas manuales)</legend>
-      <label>Ventana horaria UTC plausible de la grabación (opcional, recomendable): desde <input name="window_start" placeholder="2026-09-08T20:15:00Z" size="22">
-        hasta <input name="window_end" placeholder="2026-09-08T21:05:00Z" size="22"></label>
-      <label>Paso (m) del modo automático <input id="auto_step" type="number" value="1000"> <span class="mut">(1000 m: unos minutos; 500 m: 4 veces más lento)</span></label>
-      <label>Velocidad del sonido (m/s) <input name="sound_speed" type="number" step="0.5" value="343" style="width:5em"> <span class="mut">(331,3 + 0,606·T °C)</span></label>
-      <label>Viento (m/s) hacia el este <input name="wind_east" type="number" step="0.5" value="0" style="width:4.5em"> hacia el norte <input name="wind_north" type="number" step="0.5" value="0" style="width:4.5em"> <span class="mut">(medido o de reanálisis; no lo ajustes a ojo)</span></label>
-      <label><input name="use_weather" type="checkbox" value="true"> usar la meteorología real del día (Open-Meteo: viento y temperatura por altura, con refracción; necesita internet en el servidor; experimental)</label>
-    </fieldset>
-    <button type="submit">Localizar (eventos del detector de núcleo)</button>
-    <button type="button" id="auto">Localizar automático</button> <span id="msg" class="mut"></span>
-  </form>
-  <div id="out" hidden>
-    <h2>Eventos detectados</h2><table id="ev"></table>
-    <h2>Candidatos</h2><table id="cand"></table>
-    <p class="mut">La región es el conjunto de ubicaciones compatibles (valle de coste) más un margen heurístico; con trazas casi paralelas es alargada. No es una garantía de cobertura.</p>
-    <div id="map"></div>
-  </div>
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script>
-    const API = "http://127.0.0.1:8000";
-    const $ = (id) => document.getElementById(id);
-    fetch(API + "/health").then(r => r.json()).then(d => { $("status").textContent = d.status; $("status").className = "ok"; })
-      .catch(() => { $("status").textContent = "sin conexión (arranca uvicorn)"; $("status").className = "bad"; });
-    function fill(tbl, head, rows) {
-      tbl.replaceChildren();
-      const add = (cells, tag) => { const tr = document.createElement("tr");
-        cells.forEach(c => { const e = document.createElement(tag); e.textContent = c; tr.appendChild(e); }); tbl.appendChild(tr); };
-      add(head, "th"); rows.forEach(r => add(r, "td"));
-    }
-    let map, layer;
-    function render(data) {
-      fill($("ev"), ["#", "t_cpa (s)", "f0 (Hz)", "v (m/s)", "d_cpa (m)", "rms (Hz)"],
-        data.events.map(v => [v.index, v.t_cpa.toFixed(1), v.f0_hz.toFixed(1), v.v_m_s.toFixed(1), v.d_cpa_m.toFixed(0), v.rms_hz.toFixed(2)]));
-      fill($("cand"), ["#", "vuelos (tipo)", "lat, lon (mejor punto)", "coste", "región mayor × menor (m)"],
-        data.candidates.map((c, i) => [i + 1, c.icao24s.map((h, k) => h + " (" + (c.type_codes[k] || "?") + ")").join(" → "),
-          c.lat.toFixed(5) + ", " + c.lon.toFixed(5) + (c.position_source && c.position_source.startsWith("spectrogram_evidence") ? " (evidencia del espectrograma" + (c.atmosphere ? " + meteorología)" : ")") : ""), c.cost.toFixed(3),
-          c.region ? c.region.extent_major_m.toFixed(0) + " × " + c.region.extent_minor_m.toFixed(0) + (c.region.truncated ? " (truncada)" : "") : "—"]));
-      $("out").hidden = false;
-      const notes = (data.stats.warnings || []).concat(data.auto ? data.auto.caveats : []);
-      $("msg").textContent = notes.join(" · ") + (data.candidates[0] && data.candidates[0].atmosphere ? " · Meteorología: " + data.candidates[0].atmosphere.source : "");
-      if (!map) { map = L.map("map"); L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { attribution: "© OpenStreetMap" }).addTo(map); }
-      if (layer) layer.remove(); layer = L.layerGroup().addTo(map);
-      const best = data.candidates[0];
-      if (best) {
-        if (best.region) best.region.points_geojson.coordinates.forEach(([lo, la]) => L.circleMarker([la, lo], { radius: 3 }).addTo(layer));
-        const c = best.region ? best.region.centroid : { lat: best.lat, lon: best.lon };
-        L.marker([c.lat, c.lon]).addTo(layer).bindPopup("Centroide de la región del candidato 1");
-        if (best.lat_locate !== undefined) L.circleMarker([best.lat_locate, best.lon_locate], { radius: 6, color: "#b3261e" }).addTo(layer).bindPopup("Mejor punto de locate (coste de curvas)");
-        if (best.position_source && best.position_source.startsWith("spectrogram_evidence")) L.circleMarker([best.lat, best.lon], { radius: 6, color: "#1a7f37" }).addTo(layer).bindPopup("Pico de evidencia del espectrograma" + (best.atmosphere ? " (con la meteorología)" : ""));
-        if (best.alt) L.circleMarker([best.alt.lat, best.alt.lon], { radius: 6, color: "#1f6feb" }).addTo(layer).bindPopup(best.alt.label + ": pico de evidencia");
-        map.setView([c.lat, c.lon], 14);
-      } else { $("msg").textContent = "sin candidatos"; }
-    }
-    function errText(data) { return typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail); }
-    $("f").addEventListener("submit", async (e) => {
-      e.preventDefault(); $("msg").textContent = "analizando… (puede tardar minutos)"; $("out").hidden = true;
-      try {
-        const res = await fetch(API + "/analyze", { method: "POST", body: new FormData(e.target) });
-        const data = await res.json();
-        if (!res.ok) throw new Error(errText(data));
-        render(data);
-      } catch (err) { $("msg").textContent = "error: " + err.message; }
-    });
-    $("auto").addEventListener("click", async () => {
-      const form = $("f"); if (!form.reportValidity()) return;
-      const fd = new FormData(form); fd.set("step_m", $("auto_step").value);
-      ["window_start", "window_end"].forEach(k => { if (!String(fd.get(k) || "").trim()) fd.delete(k); });
-      $("auto").disabled = true; $("out").hidden = true; $("msg").textContent = "enviando…";
-      try {
-        const res = await fetch(API + "/auto-locate", { method: "POST", body: fd });
-        const first = await res.json();
-        if (!res.ok) throw new Error(errText(first));
-        for (;;) {
-          await new Promise(r => setTimeout(r, 3000));
-          const st = await (await fetch(API + "/jobs/" + first.job_id)).json();
-          if (st.status === "error") throw new Error(st.error);
-          if (st.status === "done") { render(st.result); break; }
-          $("msg").textContent = (st.stage || "trabajando") + " · " + Math.round((st.progress || 0) * 100) + " %";
-        }
-      } catch (err) { $("msg").textContent = "error: " + err.message; }
-      finally { $("auto").disabled = false; }
-    });
-  </script>
-</body>
-</html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ASWG · Geolocalización por sonido de aviones</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+:root{--bg:#0b1020;--card:#131a2e;--line:#243050;--tx:#e8ecf8;--mut:#8b97b8;--ac:#6ea8ff;--ac2:#9b7bff;--ok:#4ade80;--er:#f87171}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,Segoe UI,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#1b2650 0,transparent 60%),var(--bg);color:var(--tx);min-height:100vh}
+.wrap{max-width:1180px;margin:0 auto;padding:28px 20px 60px}
+header{display:flex;align-items:center;gap:14px;margin-bottom:26px}
+.logo{width:42px;height:42px;border-radius:12px;background:linear-gradient(135deg,var(--ac),var(--ac2));display:grid;place-items:center;font-weight:800;box-shadow:0 6px 24px #6ea8ff44}
+h1{font-size:20px;margin:0}header p{margin:0;color:var(--mut);font-size:13px}.pill{margin-left:auto;font-size:12px;padding:4px 10px;border-radius:99px;border:1px solid var(--line);color:var(--mut)}.pill.ok{color:var(--ok);border-color:#1f5f3a}.pill.er{color:var(--er);border-color:#6b2b2b}
+.grid{display:grid;grid-template-columns:360px 1fr;gap:20px}@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.card{background:linear-gradient(180deg,#151d34,var(--card));border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 10px 30px #0006}
+h2{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);margin:0 0 12px}
+label{display:block;font-size:12px;color:var(--mut);margin:12px 0 4px}
+input,select{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--line);background:#0e1426;color:var(--tx);font:inherit}input:focus{outline:2px solid #6ea8ff66;border-color:var(--ac)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.drop{border:2px dashed var(--line);border-radius:14px;padding:18px;text-align:center;color:var(--mut);cursor:pointer;transition:.2s}.drop:hover,.drop.on{border-color:var(--ac);color:var(--tx);background:#6ea8ff10}.drop b{color:var(--tx);display:block}
+details{margin-top:14px;border-top:1px solid var(--line);padding-top:10px}summary{cursor:pointer;color:var(--mut);font-size:13px}
+button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:12px;font:inherit;font-weight:700;color:#fff;cursor:pointer;background:linear-gradient(135deg,var(--ac),var(--ac2));box-shadow:0 8px 24px #6ea8ff44;transition:.2s}button:hover{transform:translateY(-1px)}button:disabled{opacity:.5;cursor:wait;transform:none}
+.prog{height:8px;border-radius:99px;background:#0e1426;overflow:hidden;margin:10px 0}.prog i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--ac),var(--ac2));transition:width .6s}
+.stage{display:flex;justify-content:space-between;color:var(--mut);font-size:13px}
+#map{height:420px;border-radius:12px;border:1px solid var(--line);margin-top:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:14px 0}.stat{background:#0e1426;border:1px solid var(--line);border-radius:12px;padding:10px 12px}.stat small{color:var(--mut);display:block;font-size:11px;text-transform:uppercase;letter-spacing:.08em}.stat b{font-size:17px}
+.cand{display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px;margin-top:8px;background:#0e1426;cursor:pointer}.cand:hover{border-color:var(--ac)}.cand.top{border-color:#3b5bb0;background:#6ea8ff12}
+.rk{width:26px;height:26px;border-radius:8px;display:grid;place-items:center;background:#243050;font-weight:700;font-size:13px}.top .rk{background:linear-gradient(135deg,var(--ac),var(--ac2))}
+.cand small{color:var(--mut)}.warn{margin-top:14px;padding:10px 12px;border-radius:12px;background:#3a2f12;border:1px solid #6b5a22;color:#f5d98b;font-size:13px}
+.ghost{width:auto;margin:0;padding:7px 12px;background:#0e1426;border:1px solid var(--line);box-shadow:none;font-weight:600;font-size:13px;color:var(--tx);text-decoration:none;border-radius:10px;display:inline-block;cursor:pointer}.ghost:hover{border-color:var(--ac);transform:none}.acts{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}.badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:12px;font-weight:700}.b1{background:#12351f;color:var(--ok)}.b2{background:#3a2f12;color:#f5d98b}.b3{background:#3b1a1a;color:var(--er)}.hi{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;margin-top:6px;cursor:pointer;font-size:13px}.hi:hover{border-color:var(--ac)}.hi small{color:var(--mut)}.cv{width:100%;height:230px;background:#0e1426;border:1px solid var(--line);border-radius:12px;margin-top:8px}.err{color:var(--er)}.empty{color:var(--mut);text-align:center;padding:50px 10px}.hide{display:none}@media(prefers-reduced-motion:reduce){*{transition:none!important}}:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
+</style></head><body><div class="wrap"><noscript><p class="err">Esta interfaz necesita JavaScript.</p></noscript>
+<header><div class="logo">✈︎</div><div><h1>ASWG</h1><p>Geolocalización de audio por el efecto Doppler de los aviones</p></div><span id="api" class="pill">comprobando API…</span></header>
+<div class="grid">
+<div><form id="f" class="card"><h2>Nueva localización</h2>
+<div class="drop" id="drop"><b id="fname">Suelta aquí el audio (.wav)</b><span>o haz clic para elegirlo</span><input id="audio" name="audio" type="file" accept=".wav,audio/wav" class="hide" required></div>
+<label>Fichero ADS-B del servidor</label><input name="adsb_file" list="dl" value="adsb_2026-09-08.csv" required><datalist id="dl"></datalist>
+<div class="row"><div><label>Latitud aprox.</label><input name="lat0" type="number" step="any" value="40.7" required></div><div><label>Longitud aprox.</label><input name="lon0" type="number" step="any" value="-73.4" required></div></div>
+<div class="row"><div><label>Ventana inicio (UTC)</label><input name="window_start" placeholder="2026-09-08T20:15"></div><div><label>Ventana fin (UTC)</label><input name="window_end" placeholder="2026-09-08T21:05"></div></div>
+<details><summary>Ajustes avanzados</summary>
+<div class="row"><div><label>Paso rejilla (m)</label><input name="step_m" type="number" value="1000"></div><div><label>Radio región (m)</label><input name="region_half_m" type="number" value="15000"></div></div>
+<div class="row"><div><label>Velocidad sonido (m/s)</label><input name="sound_speed" type="number" step="0.1" value="343"></div><div><label>Altura observador (m)</label><input name="obs_height_m" type="number" value="0"></div></div>
+<div class="row"><div><label>Viento E (m/s)</label><input name="wind_east" type="number" step="0.1" value="0"></div><div><label>Viento N (m/s)</label><input name="wind_north" type="number" step="0.1" value="0"></div></div>
+<label><input type="checkbox" name="use_weather" value="true" style="width:auto"> Usar meteorología real (Open-Meteo)</label></details>
+<button id="go">Localizar</button></form><div class="card hide" id="hist" style="margin-top:20px"></div></div>
+<div><div class="card" id="run"><h2>Estado</h2><div id="idle" class="empty">Sube un audio y pulsa <b>Localizar</b>.<br>El análisis tarda varios minutos.</div>
+<div id="busy" class="hide"><div class="stage"><span id="stage" role="status" aria-live="polite">En cola</span><span id="tm">0:00</span></div><div class="prog"><i id="bar"></i></div><button type="button" class="ghost" id="cancel" style="margin-top:6px">Cancelar análisis</button></div><div id="msg" role="alert"></div></div>
+<div class="card hide" id="res" style="margin-top:20px"><h2>Resultado</h2>
+<div class="stats" id="stats"></div><div class="acts" id="acts"></div><div id="map"></div><div id="cands"></div><div id="curves"></div><div id="cav"></div></div></div></div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const API=(location.protocol==="file:"||location.port==="5173")?"http://127.0.0.1:8000":"",$=i=>document.getElementById(i);let map,layer,timer,curJob;
+fetch(API+"/health").then(r=>r.json()).then(()=>{$("api").textContent="API conectada";$("api").className="pill ok"}).catch(()=>{$("api").textContent="API no disponible";$("api").className="pill er"});
+const drop=$("drop"),inp=$("audio");drop.onclick=()=>inp.click();inp.onchange=()=>{$("fname").textContent=inp.files[0]?.name||"Suelta aquí el audio (.wav)"};
+["dragover","dragenter"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add("on")}));
+["dragleave","drop"].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove("on")}));
+drop.addEventListener("drop",ev=>{inp.files=ev.dataTransfer.files;inp.onchange()});
+const fmt=s=>Math.floor(s/60)+":"+String(Math.floor(s%60)).padStart(2,"0");
+const utc=t=>new Date(t*1000).toISOString().slice(11,19)+" UTC";
+const sv=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}},ld=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch(e){return d}};
+function busy(on){$("go").disabled=on;$("busy").classList.toggle("hide",!on);if(on){$("idle").classList.add("hide");$("res").classList.add("hide");$("msg").innerHTML="";$("bar").style.width="2%"}}
+async function poll(id,t0){curJob=id;$("cancel").disabled=false;$("cancel").textContent="Cancelar análisis";busy(true);clearInterval(timer);timer=setInterval(()=>$("tm").textContent=fmt((Date.now()-t0)/1000),1000);
+ try{for(;;){const r=await fetch(API+"/jobs/"+id);if(r.status===404)throw new Error("El trabajo ya no existe (¿se reinició el servidor?)");const j=await r.json();
+  $("stage").textContent=j.stage||"…";$("bar").style.width=Math.max(2,(j.progress||0)*100)+"%";
+  if(j.status==="done"){localStorage.removeItem("aswg_job");save(j.result);show(j.result);break}
+  if(j.status==="error")throw new Error(j.error);if(j.status==="cancelled")throw new Error("Análisis cancelado");await new Promise(s=>setTimeout(s,2000))}}
+ catch(err){localStorage.removeItem("aswg_job");$("msg").innerHTML='<p class="err">'+err.message+'</p>'}
+ clearInterval(timer);busy(false)}
+$("f").onsubmit=async e=>{e.preventDefault();const fd=new FormData(e.target);for(const[k,v]of[...fd])if(v==="")fd.delete(k);busy(true);
+ try{const r=await fetch(API+"/auto-locate",{method:"POST",body:fd});if(!r.ok)throw new Error((await r.json()).detail||r.status);const{job_id}=await r.json();const t0=Date.now();sv("aswg_job",{id:job_id,t0,name:inp.files[0]?.name});poll(job_id,t0)}
+ catch(err){busy(false);$("msg").innerHTML='<p class="err">'+err.message+'</p>'}};
+function save(res){const t=res.candidates?.[0],h=ld("aswg_hist",[]);h.unshift({when:Date.now(),name:ld("aswg_job",{}).name||inp.files[0]?.name||"audio",pair:t?t.icao24s.join(" + "):"sin resultado",res});sv("aswg_hist",h.slice(0,6));hist()}
+function hist(){const h=ld("aswg_hist",[]);$("hist").classList.toggle("hide",!h.length);$("hist").innerHTML="<h2>Análisis anteriores</h2>"+h.map((x,i)=>`<div class="hi" data-i="${i}"><span>${x.name}<br><small>${x.pair}</small></span><small>${new Date(x.when).toLocaleString()}</small></div>`).join("");
+ document.querySelectorAll(".hi").forEach(el=>el.onclick=()=>show(h[el.dataset.i].res))}
+function drawCurves(cs){const box=$("curves");if(!cs||!cs.length){box.innerHTML="";return}
+ box.innerHTML="<h2 style='margin-top:18px'>Curvas Doppler: observada frente a modelo</h2>"+cs.map((c,i)=>`<small style="color:var(--mut)">${c.icao24} · <span style="color:#6ea8ff">● ridge observado</span> · <span style="color:#fbbf24">— modelo en la posición de locate</span></small><canvas class="cv" id="cv${i}"></canvas>`).join("");
+ cs.forEach((c,i)=>{const cv=$("cv"+i),d=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;cv.width=W*d;cv.height=H*d;const x=cv.getContext("2d");x.scale(d,d);
+  const fs=c.f_obs.concat(c.f_model.filter(v=>v!=null)),t0=c.t[0],t1=c.t[c.t.length-1],f0=Math.min(...fs),f1=Math.max(...fs),m={l:46,r:12,t:12,b:26},X=t=>m.l+(t-t0)/(t1-t0||1)*(W-m.l-m.r),Y=f=>H-m.b-(f-f0)/(f1-f0||1)*(H-m.t-m.b);
+  x.strokeStyle="#243050";x.fillStyle="#8b97b8";x.font="11px system-ui";for(let k=0;k<=4;k++){const f=f0+(f1-f0)*k/4,y=Y(f);x.beginPath();x.moveTo(m.l,y);x.lineTo(W-m.r,y);x.stroke();x.fillText(f.toFixed(0)+" Hz",4,y+4)}
+  x.fillText("t = "+t0.toFixed(0)+" s",m.l,H-8);x.fillText(t1.toFixed(0)+" s",W-m.r-34,H-8);
+  x.fillStyle="#6ea8ff99";c.t.forEach((t,j)=>{x.beginPath();x.arc(X(t),Y(c.f_obs[j]),2.4,0,7);x.fill()});
+  x.strokeStyle="#fbbf24";x.lineWidth=2;x.beginPath();let pen=false;c.t.forEach((t,j)=>{const v=c.f_model[j];if(v==null){pen=false;return}pen?x.lineTo(X(t),Y(v)):x.moveTo(X(t),Y(v));pen=true});x.stroke()})}
+function ellipse(c,a,b,az){const pts=[],r=Math.PI/180,A=Math.max(a,300)/2,B=Math.max(b,300)/2,s=Math.sin(az*r),k=Math.cos(az*r);
+ for(let d=0;d<=360;d+=10){const u=A*Math.cos(d*r),v=B*Math.sin(d*r),E=u*s+v*k,N=u*k-v*s;pts.push([c.lat+N/111320,c.lon+E/(111320*Math.cos(c.lat*r))])}return pts}
+function show(r){const c=r.candidates||[];$("res").classList.remove("hide");if(!c.length){$("stats").innerHTML="";$("cands").innerHTML='<p class="empty">Ninguna pareja superó los criterios.</p>';return}
+ const hv=(a,b)=>{const r=Math.PI/180,x=Math.sin((b.lat-a.lat)*r/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin((b.lon-a.lon)*r/2)**2;return 12742000*Math.asin(Math.sqrt(x))},t=c[0],near=c.filter(x=>hv(x,t)<=1500).length,g=t.region,gap=c[1]?c[1].score-t.score:null,cl=gap==null?[1,"única candidata"]:gap>1?[1,"clara"]:gap>.3?[2,"moderada"]:[3,"ambigua"];$("stats").innerHTML=[["Confianza (heurística)",`<span class="badge b${cl[0]}">${cl[1]}</span>`],["Consenso",near+" de "+c.length+" parejas a ≤ 1,5 km"],["Posición",t.lat.toFixed(5)+", "+t.lon.toFixed(5)],["Pareja",t.icao24s.join(" + ")],["Evidencia log10 p",t.log10p.toFixed(1)],["Coste locate",t.cost.toFixed(3)],["Incertidumbre",g?"~"+Math.round(g.extent_major_m)+" × "+Math.round(g.extent_minor_m)+" m":"—"]].map(([a,b])=>`<div class="stat"><small>${a}</small><b>${b}</b></div>`).join("");
+ if(map)map.remove();map=L.map("map").setView([t.lat,t.lon],13);L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",{attribution:"© OpenStreetMap © CARTO",maxZoom:19}).addTo(map);
+ const grp=L.featureGroup().addTo(map);if(g){(g.points_geojson?.coordinates||[]).forEach(p=>L.circleMarker([p[1],p[0]],{radius:3,color:"#6ea8ff",weight:0,fillOpacity:.35}).addTo(grp));
+  L.polygon(ellipse(g.centroid,g.extent_major_m,g.extent_minor_m,g.azimuth_deg),{color:"#9b7bff",weight:2,fillOpacity:.12}).addTo(grp)}
+ L.circleMarker([t.lat,t.lon],{radius:9,color:"#fff",weight:2,fillColor:"#6ea8ff",fillOpacity:1}).bindPopup("Estimación principal").addTo(grp);
+ c.slice(1).forEach((x,i)=>L.circleMarker([x.lat,x.lon],{radius:5,color:hv(x,t)<=1500?"#9b7bff":"#8b97b8",weight:1,fillOpacity:.5}).bindPopup("#"+(i+2)+" "+x.icao24s.join(" + ")).addTo(grp));
+ if(t.alt)L.circleMarker([t.alt.lat,t.alt.lon],{radius:6,color:"#fbbf24",fillOpacity:.8}).bindPopup(t.alt.label).addTo(grp);
+ const poly=g?ellipse(g.centroid,g.extent_major_m,g.extent_minor_m,g.azimuth_deg):[];$("acts").innerHTML=`<button class="ghost" id="cp">Copiar coordenadas</button><a class="ghost" target="_blank" href="https://www.openstreetmap.org/?mlat=${t.lat}&mlon=${t.lon}#map=15/${t.lat}/${t.lon}">Abrir en OpenStreetMap</a><button class="ghost" id="dl">Descargar GeoJSON</button>`;
+ $("cp").onclick=e=>{navigator.clipboard.writeText(t.lat.toFixed(6)+", "+t.lon.toFixed(6));e.target.textContent="Copiado ✓"};
+ $("dl").onclick=()=>{const gj={type:"FeatureCollection",features:[{type:"Feature",properties:{pareja:t.icao24s.join("+"),log10p:t.log10p},geometry:{type:"Point",coordinates:[t.lon,t.lat]}}].concat(poly.length?[{type:"Feature",properties:{tipo:"incertidumbre orientativa"},geometry:{type:"Polygon",coordinates:[poly.map(q=>[q[1],q[0]])]}}]:[])};const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(gj)],{type:"application/geo+json"}));a.download="aswg_resultado.geojson";a.click()}
+ map.fitBounds(grp.getBounds().pad(.3));setTimeout(()=>map.invalidateSize(),100);
+ $("cands").innerHTML="<h2 style='margin-top:18px'>Parejas candidatas</h2>"+c.map((x,i)=>`<div class="cand ${i?"":"top"}" data-i="${i}"><span class="rk">${i+1}</span><div><b>${x.icao24s.join(" + ")}</b> <small>${(x.type_codes||[]).map(v=>v||"?").join(" / ")}</small><br><small>log10 p ${x.log10p.toFixed(1)} · locate ${x.cost.toFixed(3)} · CPA ${x.heard_cpa_utc.map(utc).join(" · ")}</small></div></div>`).join("");
+ document.querySelectorAll(".cand").forEach(el=>el.onclick=()=>{const x=c[el.dataset.i];map.setView([x.lat,x.lon],14);L.popup().setLatLng([x.lat,x.lon]).setContent(x.icao24s.join(" + ")).openOn(map)});
+ drawCurves(t.curves);const cav=(r.auto?.caveats||[]).concat(r.stats?.warnings||[]);$("cav").innerHTML=cav.length?'<div class="warn">'+cav.map(x=>"• "+x).join("<br>")+"</div>":""}
+$("cancel").onclick=async e=>{e.target.disabled=true;e.target.textContent="Cancelando… (termina el evento en curso)";try{await fetch(API+"/jobs/"+curJob,{method:"DELETE"})}catch(_){}};
+fetch(API+"/datasets").then(r=>r.json()).then(d=>{$("dl").innerHTML=d.map(x=>`<option value="${x.name}">${x.mb} MB</option>`).join("");const i=document.querySelector("[name=adsb_file]");if(d.length&&!d.some(x=>x.name===i.value))i.value=d[0].name}).catch(()=>{});
+hist();{const pj=ld("aswg_job",null);if(pj)poll(pj.id,pj.t0)}
+</script></body></html>

@@ -133,6 +133,7 @@ class SearchConfig:
     c: float = SPEED_OF_SOUND
     atmosphere: object | None = None  # AtmosphereProfile (viento y temperatura por altura, D-042); si está, sustituye a c, wind y lapse_k en el modelo
     wind: tuple = (0.0, 0.0, 0.0)  # viento uniforme (E, N, U) en m/s; (0,0,0) = sin viento (D-040)
+    uncov_sigma: float = 25.0  # residuo (en σ) que se asigna a cada punto de la curva que el vuelo no cubre; 25 = casi descartar, ~2-3 = tolerar curvas con un tramo ajeno (fusionadas con otra ridge)
     f0_drift_sigma: float = 0.0  # >0: f0 con pendiente lineal a ~ N(0, σ²) (fracción por 10 s; régimen del motor, D-043); 0 = f0 constante
     lapse_k: float = 0.0  # gradiente de la velocidad del sonido con la altura (m/s por m); 0 = homogéneo; SOUND_LAPSE_PER_M ≈ 0.0039 (D-039)
     cpa_dt_s: float = 0.5
@@ -231,7 +232,7 @@ def _robust_cost(f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float) -> t
 
 
 def _robust_cost_batch(
-    f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float, t: np.ndarray | None = None, drift_sigma: float = 0.0
+    f: np.ndarray, g: np.ndarray, w: np.ndarray, sigma: float, t: np.ndarray | None = None, drift_sigma: float = 0.0, uncov_sigma: float = 25.0
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Como `_robust_cost` pero para m desfases a la vez: g es (m, n) con NaN. Devuelve (coste, rms, f0*) de tamaño m.
 
@@ -265,7 +266,7 @@ def _robust_cost_batch(
         f0 = b0
         pen = (b1 / (np.maximum(b0, 1.0) * drift_sigma)) ** 2
     r = (f[None, :] - model) / sigma
-    rho_bad = 2.0 * (np.sqrt(1.0 + 25.0**2) - 1.0)
+    rho_bad = 2.0 * (np.sqrt(1.0 + uncov_sigma**2) - 1.0)  # puntos de la curva fuera de la cobertura del vuelo (D-043: ajustable)
     cost = ((wm * 2.0 * (np.sqrt(1.0 + r * r) - 1.0)).sum(1) + (w[None, :] * ~ok).sum(1) * rho_bad + pen) / w.sum()
     rms = np.sqrt((wm * (f[None, :] - model) ** 2).sum(1) / np.maximum(wm.sum(1), eps))
     cost = np.where(ok.sum(1) >= 5, cost, np.inf)
@@ -319,7 +320,7 @@ def score_tuple(
         for i in range(n):
             gt, gg = grids[i]
             g = np.interp(ti[i][None, :] + deltas[:, None], gt, gg)
-            c_i, r_i, f_i = _robust_cost_batch(events[i].f, g, events[i].w, cfg.sigma_hz, events[i].t, cfg.f0_drift_sigma)
+            c_i, r_i, f_i = _robust_cost_batch(events[i].f, g, events[i].w, cfg.sigma_hz, events[i].t, cfg.f0_drift_sigma, cfg.uncov_sigma)
             costs.append(c_i)
             rms.append(r_i)
             f0s.append(f_i)
